@@ -1,0 +1,17 @@
+[Unit]
+Description=GCP MCP Remote Terminal Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mcp-hub
+WorkingDirectory=/opt/mcp-hub
+EnvironmentFile=/opt/mcp-hub/.env
+ExecStart=/opt/mcp-hub/.venv/bin/uvicorn hub_server:app --host 0.0.0.0 --port 443 --ssl-keyfile /opt/mcp-hub/certs/origin.key --ssl-certfile /opt/mcp-hub/certs/origin.pem --proxy-headers
+Restart=always
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

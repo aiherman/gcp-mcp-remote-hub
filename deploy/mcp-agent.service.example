@@ -1,0 +1,17 @@
+[Unit]
+Description=MCP Remote Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/mcp-agent
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/mcp-agent/.venv/bin/python3 /opt/mcp-agent/mac_agent.py /opt/mcp-agent/agent_config.yaml
+Restart=always
+RestartSec=5
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

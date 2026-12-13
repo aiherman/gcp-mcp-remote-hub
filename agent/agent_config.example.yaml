@@ -1,0 +1,39 @@
+# Device identifier registered in AGENT_TOKENS_JSON on the Hub
+node_id: cloud-dev
+
+# Hub WSS endpoint
+hub_ws_url: wss://mcp.example.com/agent/ws
+
+# Matching token for this node_id from Hub .env
+agent_token: replace-with-device-token
+
+# Optional outbound HTTP proxy (set to null for direct connection)
+proxy_url: null
+
+# Interactive terminal backend: auto | tmux | iterm2 | terminal | none
+terminal_backend: tmux
+
+default_cwd: ~/workspace
+max_output_bytes: 32768
+
+# Strict directory allowlist for fs_read / fs_write / fs_search / fs_patch
+allowed_roots:
+  - ~/workspace
+  - ~/mcp-agent
+  - /tmp
+
+# Optional SSH target aliases reachable from this agent via exec_cli(ssh_target=...)
+ssh_targets: {}
+#  home-nas:
+#    host: 192.168.100.10
+#    user: root
+#    port: 22
+#    key_path: ~/.ssh/your_key
+
+# Optional auto-fallback to direct WSS when proxy_url fails consecutively
+proxy_fallback_direct: false
+proxy_fail_threshold: 3
+proxy_probe_interval: 30
+fallback_dns_servers:
+  - 1.1.1.1
+  - 8.8.8.8

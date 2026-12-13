@@ -1,0 +1,392 @@
+"""
+Lightweight zero-dependency HTML templates for GCP MCP Hub read-only /status dashboard.
+"""
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MCP Hub 状态看板 · 登录</title>
+  <style>
+    :root { --bg:#0b0f19; --card:#111827; --border:rgba(148,163,184,0.18); --text:#f1f5f9; --muted:#94a3b8; --accent:#3b82f6; --rose:#fb7185; }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body { background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; }
+    .card { width:100%; max-width:380px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:28px 24px; box-shadow:0 12px 32px rgba(0,0,0,0.4); }
+    h1 { font-size:19px; margin-bottom:6px; }
+    p { font-size:13px; color:var(--muted); margin-bottom:20px; line-height:1.5; }
+    label { display:block; font-size:12px; font-weight:600; color:var(--muted); margin-bottom:6px; }
+    input[type=password] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid rgba(148,163,184,0.3); background:var(--bg); color:#fff; font-size:15px; outline:none; margin-bottom:16px; }
+    input[type=password]:focus { border-color:var(--accent); }
+    button { width:100%; padding:10px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+    .err { background:rgba(244,63,94,0.14); border:1px solid rgba(244,63,94,0.35); color:var(--rose); font-size:12.5px; padding:8px 10px; border-radius:8px; margin-bottom:14px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>GCP MCP Hub 状态看板</h1>
+    <p>只读运行监控与命令审计视图，请输入管理员密码。</p>
+    __ERROR_BLOCK__
+    <form method="post" action="/status/login">
+      <label for="password">ADMIN_PASSWORD</label>
+      <input id="password" name="password" type="password" required autofocus />
+      <button type="submit">登录查看</button>
+    </form>
+  </div>
+</body>
+</html>
+"""
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GCP MCP Hub · 运行状态与审计</title>
+  <style>
+    :root {
+      --bg:#0b0f19; --card:#111827; --elev:#162033; --border:rgba(148,163,184,0.16);
+      --border-s:rgba(148,163,184,0.28); --text:#f1f5f9; --sec:#cbd5e1; --muted:#94a3b8;
+      --green:#10b981; --green-bg:rgba(16,185,129,0.14); --green-bd:rgba(16,185,129,0.35);
+      --sky:#38bdf8; --sky-bg:rgba(56,189,248,0.14); --sky-bd:rgba(56,189,248,0.35);
+      --amber:#f59e0b; --amber-bg:rgba(245,158,11,0.16); --amber-bd:rgba(245,158,11,0.42);
+      --rose:#fb7185; --rose-bg:rgba(244,63,94,0.14); --rose-bd:rgba(244,63,94,0.35);
+      --indigo:#818cf8;
+      --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+    }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body { background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif; font-size:13.5px; line-height:1.55; }
+    .wrap { max-width:1280px; margin:0 auto; padding:20px 16px 56px; }
+    .mono { font-family:var(--mono); font-variant-numeric:tabular-nums; }
+
+    .topbar { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px 20px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:18px; }
+    .brand h1 { font-size:18px; font-weight:700; display:flex; align-items:center; gap:8px; }
+    .brand-sub { font-size:12px; color:var(--muted); margin-top:2px; }
+    .actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+    .btn { background:var(--elev); color:var(--sec); border:1px solid var(--border-s); border-radius:8px; padding:6px 12px; font-size:12.5px; font-weight:600; cursor:pointer; font-family:inherit; }
+    .btn:hover { color:#fff; border-color:var(--sky); }
+    .btn-active { background:var(--sky-bg); color:var(--sky); border-color:var(--sky-bd); }
+    .btn-danger:hover { color:var(--rose); border-color:var(--rose-bd); }
+
+    .kpi-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:18px; }
+    .kpi { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:6px; }
+    .kpi-lbl { font-size:11.5px; color:var(--muted); font-weight:600; display:flex; justify-content:space-between; }
+    .kpi-val { font-size:22px; font-weight:800; font-family:var(--mono); line-height:1.15; }
+    .kpi-sub { font-size:12px; color:var(--muted); }
+    .bar { width:100%; height:5px; background:rgba(148,163,184,0.16); border-radius:99px; overflow:hidden; display:flex; margin-top:2px; }
+    .bar-ok { background:var(--green); }
+    .bar-fail { background:var(--rose); }
+
+    .sec { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px 20px; margin-bottom:18px; }
+    .sec-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:14px; }
+    .sec-title { font-size:15px; font-weight:700; }
+
+    .node-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:12px; }
+    .node-card { background:var(--elev); border:1px solid var(--border); border-radius:12px; padding:15px 16px; display:flex; flex-direction:column; gap:10px; }
+    .node-card.warn { border-color:var(--amber-bd); box-shadow:0 0 0 1px rgba(245,158,11,0.2); }
+    .node-top { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+    .node-name { font-size:15px; font-weight:700; font-family:var(--mono); display:flex; align-items:center; gap:8px; }
+    .dot { width:9px; height:9px; border-radius:50%; display:inline-block; }
+    .dot-on { background:var(--green); box-shadow:0 0 8px var(--green); }
+    .dot-off { background:#64748b; }
+    .node-meta { font-size:12px; color:var(--muted); display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px 10px; }
+    .node-meta strong { color:var(--sec); font-weight:600; }
+    .tags { display:flex; flex-wrap:wrap; gap:6px; }
+
+    .badge { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:11.5px; font-weight:600; font-family:var(--mono); border:1px solid transparent; white-space:nowrap; }
+    .b-green { background:var(--green-bg); color:var(--green); border-color:var(--green-bd); }
+    .b-sky { background:var(--sky-bg); color:var(--sky); border-color:var(--sky-bd); }
+    .b-amber { background:var(--amber-bg); color:var(--amber); border-color:var(--amber-bd); }
+    .b-rose { background:var(--rose-bg); color:var(--rose); border-color:var(--rose-bd); }
+    .b-muted { background:rgba(148,163,184,0.1); color:var(--muted); border-color:var(--border); }
+
+    .filters { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; align-items:center; }
+    .ctrl { background:var(--bg); border:1px solid var(--border-s); color:var(--text); border-radius:8px; padding:7px 10px; font-size:12.5px; font-family:inherit; outline:none; }
+    .ctrl:focus { border-color:var(--sky); }
+    .ctrl-grow { flex:1 1 220px; min-width:180px; }
+    .tbl-wrap { overflow-x:auto; border:1px solid var(--border); border-radius:10px; background:var(--bg); }
+    table { width:100%; border-collapse:collapse; font-size:12.5px; min-width:700px; }
+    th { background:var(--elev); color:var(--muted); font-size:11.5px; font-weight:700; text-align:left; padding:10px 10px; border-bottom:1px solid var(--border); white-space:nowrap; }
+    tr.row { border-bottom:1px solid var(--border); cursor:pointer; }
+    tr.row:hover { background:rgba(56,189,248,0.06); }
+    tr.row.fail { background:rgba(244,63,94,0.05); }
+    td { padding:9px 10px; vertical-align:middle; }
+    td.cmd { max-width:440px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--sec); }
+    tr.detail { display:none; background:#0d1424; border-bottom:1px solid var(--border-s); }
+    tr.detail.open { display:table-row; }
+    .detail-grid { padding:12px 14px; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+    .pane { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px; }
+    .pane-t { font-size:11px; color:var(--muted); font-weight:700; margin-bottom:6px; text-transform:uppercase; }
+    pre { font-family:var(--mono); font-size:12px; color:#e2e8f0; white-space:pre-wrap; word-break:break-word; max-height:220px; overflow:auto; }
+    .dur-med { color:var(--amber); }
+    .dur-slow { color:var(--rose); font-weight:700; }
+    .empty { padding:28px; text-align:center; color:var(--muted); }
+
+    @media (max-width:900px) { .kpi-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .detail-grid { grid-template-columns:1fr; } }
+    @media (max-width:560px) { .kpi-grid { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <h1>GCP MCP Hub 状态看板 <span id="hubVer" class="badge b-sky">v1.3.0</span></h1>
+        <div class="brand-sub">只读监控视图 · 上次同步：<span id="lastSync" class="mono">-</span></div>
+      </div>
+      <div class="actions">
+        <button id="autoBtn" class="btn btn-active" type="button">自动刷新: 开 (15s)</button>
+        <button id="refreshBtn" class="btn" type="button">立即刷新</button>
+        <form method="post" action="/status/logout" style="display:inline;">
+          <button class="btn btn-danger" type="submit">退出</button>
+        </form>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-lbl"><span>服务端运行时长</span><span id="hubStatus" class="badge b-green">健康</span></div>
+        <div id="hubUptime" class="kpi-val">-</div>
+        <div id="hubDbInfo" class="kpi-sub mono">-</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl"><span>在线节点</span><span class="mono">WSS Registry</span></div>
+        <div id="onlineVal" class="kpi-val" style="color:var(--green);">-</div>
+        <div id="onlineSub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl"><span>近 24h 调用成功率</span><span id="rateBadge" class="badge b-green">-</span></div>
+        <div id="calls24h" class="kpi-val">-</div>
+        <div class="bar"><div id="barOk" class="bar-ok" style="width:100%"></div><div id="barFail" class="bar-fail" style="width:0%"></div></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl"><span>累计审计记录</span><span class="mono">SQLite WAL</span></div>
+        <div id="totalLogs" class="kpi-val" style="color:var(--sky);">-</div>
+        <div class="kpi-sub">保留上限 5,000 条（自动脱敏）</div>
+      </div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-head">
+        <div class="sec-title">客户端节点状态</div>
+        <div class="mono" style="font-size:12px;color:var(--muted);">降级为 via:direct-fallback 时将自动高亮告警</div>
+      </div>
+      <div id="nodeGrid" class="node-grid"></div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-head">
+        <div class="sec-title">近期命令执行审计（点击行展开参数与输出）</div>
+        <div class="mono" style="font-size:12px;color:var(--muted);">显示 <strong id="logCount" style="color:#fff;">0</strong> 条</div>
+      </div>
+      <div class="filters">
+        <input id="qInput" class="ctrl ctrl-grow" type="text" placeholder="搜索命令、路径、输出关键字..." />
+        <select id="nodeSel" class="ctrl"><option value="">全部节点</option></select>
+        <select id="toolSel" class="ctrl">
+          <option value="">全部工具</option>
+          <option value="exec_cli">exec_cli</option>
+          <option value="task_manage">task_manage</option>
+          <option value="fs_read">fs_read</option>
+          <option value="fs_write">fs_write</option>
+          <option value="iterm_send">iterm_send</option>
+          <option value="iterm_read">iterm_read</option>
+        </select>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--sec);cursor:pointer;">
+          <input id="errOnly" type="checkbox" /> 仅看失败
+        </label>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:62px;">ID</th>
+              <th style="width:142px;">时间 (本地)</th>
+              <th style="width:100px;">节点</th>
+              <th style="width:105px;">工具</th>
+              <th style="width:66px;">状态</th>
+              <th style="width:82px;text-align:right;">耗时</th>
+              <th>执行摘要</th>
+            </tr>
+          </thead>
+          <tbody id="logBody"></tbody>
+        </table>
+        <div id="logEmpty" class="empty" style="display:none;">暂无匹配的审计记录</div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    let autoRefresh = true;
+    let timer = null;
+    let cachedData = null;
+    const expanded = new Set();
+
+    const esc = s => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    const fmtDur = sec => {
+      if (sec == null) return "-";
+      if (sec < 60) return sec + "s";
+      const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+      return (d ? d + "d " : "") + (h ? h + "h " : "") + m + "m";
+    };
+    const fmtTime = iso => {
+      try {
+        const dt = new Date(iso);
+        const pad = n => String(n).padStart(2, "0");
+        return `${pad(dt.getMonth()+1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+      } catch { return iso; }
+    };
+    const summarizeArgs = (tool, args) => {
+      if (!args || typeof args !== "object") return String(args || "");
+      if (tool === "exec_cli") return (args.ssh_target ? `[ssh:${args.ssh_target}] ` : "") + (args.command || "");
+      if (tool === "task_manage") return `${args.action || ""} ${args.task_id || ""} ${args.input_text || ""}`.trim();
+      if (tool === "fs_read" || tool === "fs_write") return args.path || "";
+      if (tool === "iterm_send") return `[${args.session_name || "mcp"}] ${args.control_char ? "Ctrl+"+args.control_char : (args.command || "")}`;
+      if (tool === "iterm_read") return `[${args.session_name || "mcp"}] lines=${args.lines || 60}`;
+      return JSON.stringify(args);
+    };
+
+    function renderAll() {
+      if (!cachedData) return;
+      const { hub, nodes, stats_24h, audit_logs } = cachedData;
+      document.getElementById("hubVer").textContent = "v" + hub.version;
+      document.getElementById("hubUptime").textContent = fmtDur(hub.uptime_sec);
+      document.getElementById("hubDbInfo").textContent = `hub.db ${hub.db_size_kb} KB · ${hub.rss_mb} MB RSS`;
+      document.getElementById("onlineVal").textContent = `${hub.online_count} / ${hub.total_nodes}`;
+      document.getElementById("onlineSub").textContent = hub.online_nodes.length ? hub.online_nodes.join(", ") : "当前无在线节点";
+
+      const total24 = stats_24h.total || 0, ok24 = stats_24h.ok || 0, fail24 = total24 - ok24;
+      const pct = total24 ? Math.round((ok24 / total24) * 1000) / 10 : 100;
+      document.getElementById("calls24h").innerHTML = `<span style="color:var(--green)">${ok24}</span> <span style="color:var(--muted);font-size:14px;">/ ${total24}</span>`;
+      document.getElementById("rateBadge").textContent = pct + "%";
+      document.getElementById("rateBadge").className = "badge " + (fail24 === 0 ? "b-green" : "b-amber");
+      document.getElementById("barOk").style.width = (total24 ? (ok24 / total24 * 100) : 100) + "%";
+      document.getElementById("barFail").style.width = (total24 ? (fail24 / total24 * 100) : 0) + "%";
+      document.getElementById("totalLogs").textContent = hub.total_audit_rows.toLocaleString();
+
+      const sel = document.getElementById("nodeSel");
+      const curSel = sel.value;
+      sel.innerHTML = '<option value="">全部节点</option>' + nodes.map(n => `<option value="${esc(n.node_id)}">${esc(n.node_id)}</option>`).join("");
+      sel.value = curSel;
+
+      document.getElementById("nodeGrid").innerHTML = nodes.map(n => {
+        const online = n.status === "online";
+        const caps = n.capabilities || [];
+        const via = caps.find(c => c.startsWith("via:")) || "";
+        const term = caps.find(c => c.startsWith("terminal:")) || "";
+        const isFallback = via === "via:direct-fallback";
+        const viaBadge = !online ? '<span class="badge b-muted">offline</span>' :
+          isFallback ? '<span class="badge b-amber">⚠ via:direct-fallback</span>' :
+          via === "via:proxy" ? '<span class="badge b-green">via:proxy</span>' :
+          via === "via:direct" ? '<span class="badge b-sky">via:direct</span>' :
+          '<span class="badge b-green">online</span>';
+        const sshTags = (n.ssh_targets || []).map(t => `<span class="badge b-sky">ssh:${esc(t)}</span>`).join("");
+        const termTag = term ? `<span class="badge b-muted">${esc(term)}</span>` : "";
+        return `
+          <div class="node-card ${isFallback ? "warn" : ""}">
+            <div class="node-top">
+              <div class="node-name"><span class="dot ${online ? "dot-on" : "dot-off"}"></span>${esc(n.node_id)}</div>
+              ${viaBadge}
+            </div>
+            <div class="node-meta">
+              <div>主机: <strong class="mono">${esc(n.hostname || "-")}</strong></div>
+              <div>系统: <strong class="mono">${esc(n.platform || "-")}</strong></div>
+              <div>在线时长: <strong class="mono">${online ? fmtDur(n.uptime_sec) : "-"}</strong></div>
+              <div>最近心跳: <strong class="mono">${n.last_seen_sec_ago != null ? n.last_seen_sec_ago + "s 前" : "-"}</strong></div>
+            </div>
+            <div class="tags">${termTag}${sshTags || '<span class="badge b-muted">无 SSH 托管</span>'}</div>
+          </div>`;
+      }).join("");
+
+      renderLogs(audit_logs);
+    }
+
+    function renderLogs(logs) {
+      const q = document.getElementById("qInput").value.trim().toLowerCase();
+      const nf = document.getElementById("nodeSel").value;
+      const tf = document.getElementById("toolSel").value;
+      const ef = document.getElementById("errOnly").checked;
+
+      const list = logs.filter(r => {
+        if (nf && r.node_id !== nf) return false;
+        if (tf && r.tool_name !== tf) return false;
+        if (ef && r.ok) return false;
+        if (q) {
+          const hay = `${r.id} ${r.node_id} ${r.tool_name} ${JSON.stringify(r.args)} ${r.output_preview}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      document.getElementById("logCount").textContent = list.length;
+      document.getElementById("logEmpty").style.display = list.length ? "none" : "block";
+
+      document.getElementById("logBody").innerHTML = list.map(r => {
+        const open = expanded.has(r.id);
+        const durCls = r.duration_ms >= 10000 ? "dur-slow" : r.duration_ms >= 3000 ? "dur-med" : "";
+        return `
+          <tr class="row ${r.ok ? "" : "fail"}" data-id="${r.id}">
+            <td class="mono" style="color:var(--muted);">#${r.id}</td>
+            <td class="mono" style="color:var(--muted);white-space:nowrap;">${esc(fmtTime(r.ts_utc))}</td>
+            <td><span class="badge b-sky">${esc(r.node_id)}</span></td>
+            <td><span class="badge b-muted">${esc(r.tool_name)}</span></td>
+            <td><span class="badge ${r.ok ? "b-green" : "b-rose"}">${r.ok ? "成功" : "失败"}</span></td>
+            <td class="mono ${durCls}" style="text-align:right;white-space:nowrap;">${r.duration_ms} ms</td>
+            <td class="cmd mono">${esc(summarizeArgs(r.tool_name, r.args))}</td>
+          </tr>
+          <tr class="detail ${open ? "open" : ""}">
+            <td colspan="7">
+              <div class="detail-grid">
+                <div class="pane"><div class="pane-t">调用参数 (已脱敏)</div><pre>${esc(JSON.stringify(r.args, null, 2))}</pre></div>
+                <div class="pane"><div class="pane-t">输出预览</div><pre style="color:${r.ok ? "#a7f3d0" : "#fda4af"}">${esc(r.output_preview)}</pre></div>
+              </div>
+            </td>
+          </tr>`;
+      }).join("");
+    }
+
+    async function fetchStatus() {
+      try {
+        const res = await fetch("/api/status?limit=80", { credentials: "same-origin" });
+        if (res.status === 401) { window.location.reload(); return; }
+        cachedData = await res.json();
+        document.getElementById("lastSync").textContent = new Date().toLocaleTimeString();
+        renderAll();
+      } catch (e) {
+        document.getElementById("hubStatus").textContent = "拉取失败";
+        document.getElementById("hubStatus").className = "badge b-rose";
+      }
+    }
+
+    function resetTimer() {
+      clearInterval(timer);
+      if (autoRefresh) {
+        timer = setInterval(() => { if (document.visibilityState === "visible") fetchStatus(); }, 15000);
+      }
+    }
+
+    document.getElementById("refreshBtn").addEventListener("click", fetchStatus);
+    document.getElementById("autoBtn").addEventListener("click", () => {
+      autoRefresh = !autoRefresh;
+      const b = document.getElementById("autoBtn");
+      b.textContent = autoRefresh ? "自动刷新: 开 (15s)" : "自动刷新: 关";
+      b.classList.toggle("btn-active", autoRefresh);
+      resetTimer();
+    });
+    ["qInput", "nodeSel", "toolSel", "errOnly"].forEach(id => {
+      document.getElementById(id).addEventListener(id === "qInput" ? "input" : "change", () => {
+        if (cachedData) renderLogs(cachedData.audit_logs);
+      });
+    });
+    document.getElementById("logBody").addEventListener("click", e => {
+      const tr = e.target.closest("tr.row");
+      if (!tr) return;
+      const id = Number(tr.dataset.id);
+      expanded.has(id) ? expanded.delete(id) : expanded.add(id);
+      if (cachedData) renderLogs(cachedData.audit_logs);
+    });
+
+    fetchStatus();
+    resetTimer();
+  </script>
+</body>
+</html>
+"""

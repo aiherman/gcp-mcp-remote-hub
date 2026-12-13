@@ -1,0 +1,26 @@
+# Secrets, credentials & runtime state
+.env
+.env.*
+!.env.example
+agent_config.yaml
+*.pem
+*.key
+*.crt
+*.db
+*.db-shm
+*.db-wal
+certs/
+logs/
+
+# Python & virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.bak
+*.bak.*
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
