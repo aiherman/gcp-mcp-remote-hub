@@ -81,16 +81,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .sec-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:14px; }
     .sec-title { font-size:15px; font-weight:700; }
 
-    .node-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:12px; }
+    .node-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; }
     .node-card { background:var(--elev); border:1px solid var(--border); border-radius:12px; padding:15px 16px; display:flex; flex-direction:column; gap:10px; }
     .node-card.warn { border-color:var(--amber-bd); box-shadow:0 0 0 1px rgba(245,158,11,0.2); }
-    .node-top { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+    .node-card.err { border-color:var(--rose-bd); box-shadow:0 0 0 1px rgba(244,63,94,0.2); }
+    .node-top { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
     .node-name { font-size:15px; font-weight:700; font-family:var(--mono); display:flex; align-items:center; gap:8px; }
     .dot { width:9px; height:9px; border-radius:50%; display:inline-block; }
     .dot-on { background:var(--green); box-shadow:0 0 8px var(--green); }
     .dot-off { background:#64748b; }
     .node-meta { font-size:12px; color:var(--muted); display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px 10px; }
     .node-meta strong { color:var(--sec); font-weight:600; }
+    .node-net { font-size:11.5px; color:var(--muted); background:rgba(11,15,25,0.55); border:1px solid var(--border); border-radius:8px; padding:7px 10px; display:flex; flex-wrap:wrap; gap:8px 14px; font-family:var(--mono); }
+    .node-net b { color:var(--text); font-weight:600; }
+    .node-issues { background:rgba(244,63,94,0.08); border:1px solid var(--rose-bd); border-radius:8px; padding:8px 10px; font-size:11.5px; display:flex; flex-direction:column; gap:5px; }
+    .node-issues.warn-only { background:rgba(245,158,11,0.08); border-color:var(--amber-bd); }
+    .issue-line { color:var(--sec); line-height:1.4; }
+    .issue-fix { font-family:var(--mono); font-size:11px; color:var(--sky); background:rgba(11,15,25,0.7); padding:3px 6px; border-radius:5px; margin-top:2px; display:inline-block; word-break:break-all; user-select:all; }
     .tags { display:flex; flex-wrap:wrap; gap:6px; }
 
     .badge { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:11.5px; font-weight:600; font-family:var(--mono); border:1px solid transparent; white-space:nowrap; }
@@ -130,10 +137,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="wrap">
     <header class="topbar">
       <div class="brand">
-        <h1>GCP MCP Hub 状态看板 <span id="hubVer" class="badge b-sky">v1.3.0</span></h1>
-        <div class="brand-sub">只读监控视图 · 上次同步：<span id="lastSync" class="mono">-</span></div>
+        <h1>GCP MCP Hub 状态看板 <span id="hubVer" class="badge b-sky">v1.4.0</span></h1>
+        <div class="brand-sub">运行监控与全链路体检 · 上次同步：<span id="lastSync" class="mono">-</span></div>
       </div>
       <div class="actions">
+        <button id="doctorBtn" class="btn" type="button">全链路体检</button>
         <button id="autoBtn" class="btn btn-active" type="button">自动刷新: 开 (15s)</button>
         <button id="refreshBtn" class="btn" type="button">立即刷新</button>
         <form method="post" action="/status/logout" style="display:inline;">
@@ -144,12 +152,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <section class="kpi-grid">
       <div class="kpi">
-        <div class="kpi-lbl"><span>服务端运行时长</span><span id="hubStatus" class="badge b-green">健康</span></div>
+        <div class="kpi-lbl"><span>服务端运行时长</span><span id="hubCertBadge" class="badge b-muted">TLS -</span></div>
         <div id="hubUptime" class="kpi-val">-</div>
         <div id="hubDbInfo" class="kpi-sub mono">-</div>
       </div>
       <div class="kpi">
-        <div class="kpi-lbl"><span>在线节点</span><span class="mono">WSS Registry</span></div>
+        <div class="kpi-lbl"><span>在线节点</span><span id="hubStatus" class="badge b-green">健康</span></div>
         <div id="onlineVal" class="kpi-val" style="color:var(--green);">-</div>
         <div id="onlineSub" class="kpi-sub">-</div>
       </div>
@@ -167,8 +175,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <section class="sec">
       <div class="sec-head">
-        <div class="sec-title">客户端节点状态</div>
-        <div class="mono" style="font-size:12px;color:var(--muted);">降级为 via:direct-fallback 时将自动高亮告警</div>
+        <div class="sec-title">客户端节点全链路状态</div>
+        <div id="expectedVerHint" class="mono" style="font-size:12px;color:var(--muted);">版本漂移、降级 fallback 或 SSH 异常将自动高亮并给出修复建议</div>
       </div>
       <div id="nodeGrid" class="node-grid"></div>
     </section>
@@ -185,8 +193,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <option value="">全部工具</option>
           <option value="exec_cli">exec_cli</option>
           <option value="task_manage">task_manage</option>
+          <option value="cluster_doctor">cluster_doctor</option>
           <option value="fs_read">fs_read</option>
           <option value="fs_write">fs_write</option>
+          <option value="fs_search">fs_search</option>
+          <option value="fs_patch">fs_patch</option>
           <option value="iterm_send">iterm_send</option>
           <option value="iterm_read">iterm_read</option>
         </select>
@@ -201,7 +212,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <th style="width:62px;">ID</th>
               <th style="width:142px;">时间 (本地)</th>
               <th style="width:100px;">节点</th>
-              <th style="width:105px;">工具</th>
+              <th style="width:118px;">工具</th>
               <th style="width:66px;">状态</th>
               <th style="width:82px;text-align:right;">耗时</th>
               <th>执行摘要</th>
@@ -227,6 +238,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
       return (d ? d + "d " : "") + (h ? h + "h " : "") + m + "m";
     };
+    const fmtMs = v => (v == null ? "-" : `${Math.round(v)}ms`);
     const fmtTime = iso => {
       try {
         const dt = new Date(iso);
@@ -237,12 +249,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const summarizeArgs = (tool, args) => {
       if (!args || typeof args !== "object") return String(args || "");
       if (tool === "exec_cli") return (args.ssh_target ? `[ssh:${args.ssh_target}] ` : "") + (args.command || "");
-      if (tool === "task_manage") return `${args.action || ""} ${args.task_id || ""} ${args.input_text || ""}`.trim();
-      if (tool === "fs_read" || tool === "fs_write") return args.path || "";
+      if (tool === "task_manage") {
+        const extra = [];
+        if (args.offset != null) extra.push(`offset=${args.offset}`);
+        if (args.grep) extra.push(`grep=${args.grep}`);
+        if (args.wait_sec) extra.push(`wait=${args.wait_sec}s`);
+        if (args.input_text) extra.push(`in=${args.input_text}`);
+        return `${args.action || ""} ${args.task_id || ""} ${extra.join(" ")}`.trim();
+      }
+      if (tool === "fs_read" || tool === "fs_write" || tool === "fs_patch") return args.path || "";
+      if (tool === "fs_search") return `/${args.query || ""}/ in ${args.path || "."}`;
+      if (tool === "cluster_doctor") return args.node_id ? `node=${args.node_id}` : "all nodes";
       if (tool === "iterm_send") return `[${args.session_name || "mcp"}] ${args.control_char ? "Ctrl+"+args.control_char : (args.command || "")}`;
       if (tool === "iterm_read") return `[${args.session_name || "mcp"}] lines=${args.lines || 60}`;
       return JSON.stringify(args);
     };
+
+    function renderCertBadge(cert) {
+      const el = document.getElementById("hubCertBadge");
+      if (!cert || !cert.exists) {
+        el.textContent = "未配置本地证书";
+        el.className = "badge b-muted";
+        el.title = cert?.path || "";
+        return;
+      }
+      const d = cert.days_left;
+      el.title = `${cert.path} · 到期: ${cert.not_after || "-"}`;
+      if (cert.status === "expired" || cert.status === "critical") {
+        el.textContent = d != null && d <= 0 ? "Origin CA 已过期" : `Origin CA ${d}天`;
+        el.className = "badge b-rose";
+      } else if (cert.status === "warn") {
+        el.textContent = `Origin CA ${d}天`;
+        el.className = "badge b-amber";
+      } else {
+        el.textContent = d != null ? `Origin CA 剩余 ${d}天` : "Origin CA OK";
+        el.className = "badge b-green";
+      }
+    }
 
     function renderAll() {
       if (!cachedData) return;
@@ -250,6 +293,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById("hubVer").textContent = "v" + hub.version;
       document.getElementById("hubUptime").textContent = fmtDur(hub.uptime_sec);
       document.getElementById("hubDbInfo").textContent = `hub.db ${hub.db_size_kb} KB · ${hub.rss_mb} MB RSS`;
+      document.getElementById("hubStatus").textContent = "健康";
+      document.getElementById("hubStatus").className = "badge b-green";
+      renderCertBadge(hub.tls_cert);
+      if (hub.expected_agent_version) {
+        document.getElementById("expectedVerHint").textContent = `期望 Agent 版本 v${hub.expected_agent_version} · 漂移 / fallback / SSH 异常将自动高亮`;
+      }
+
       document.getElementById("onlineVal").textContent = `${hub.online_count} / ${hub.total_nodes}`;
       document.getElementById("onlineSub").textContent = hub.online_nodes.length ? hub.online_nodes.join(", ") : "当前无在线节点";
 
@@ -273,17 +323,58 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const via = caps.find(c => c.startsWith("via:")) || "";
         const term = caps.find(c => c.startsWith("terminal:")) || "";
         const isFallback = via === "via:direct-fallback";
+        const health = n.health || {};
+        const issues = Array.isArray(health.issues) ? health.issues : [];
+        const hasErr = !online || health.overall === "error" || issues.some(i => i.level === "error");
+        const hasWarn = isFallback || n.version_drift || health.overall === "warn" || issues.length > 0;
+        const cardCls = hasErr ? "err" : (hasWarn ? "warn" : "");
+
         const viaBadge = !online ? '<span class="badge b-muted">offline</span>' :
           isFallback ? '<span class="badge b-amber">⚠ via:direct-fallback</span>' :
           via === "via:proxy" ? '<span class="badge b-green">via:proxy</span>' :
           via === "via:direct" ? '<span class="badge b-sky">via:direct</span>' :
           '<span class="badge b-green">online</span>';
-        const sshTags = (n.ssh_targets || []).map(t => `<span class="badge b-sky">ssh:${esc(t)}</span>`).join("");
+
+        const verBadge = n.agent_version
+          ? (n.version_drift
+              ? `<span class="badge b-amber" title="期望 v${esc(hub.expected_agent_version)}">⚠ v${esc(n.agent_version)}</span>`
+              : `<span class="badge b-sky">v${esc(n.agent_version)}</span>`)
+          : "";
+        const supBadge = n.supervisor ? `<span class="badge b-muted">${esc(n.supervisor)}</span>` : "";
+
+        const sshHealth = health.ssh || {};
+        const sshTags = (n.ssh_targets || []).map(t => {
+          const st = sshHealth[t];
+          if (!st) return `<span class="badge b-muted">ssh:${esc(t)}</span>`;
+          if (st.ok) return `<span class="badge b-green" title="SSH 免密正常">✓ ssh:${esc(t)} ${fmtMs(st.rtt_ms)}</span>`;
+          return `<span class="badge b-rose" title="${esc(st.fix_hint || st.error || st.status)}">✗ ssh:${esc(t)} ${esc(st.status)}</span>`;
+        }).join("");
         const termTag = term ? `<span class="badge b-muted">${esc(term)}</span>` : "";
+
+        const taskSum = health.task_summary || {};
+        const taskWarn = (taskSum.waiting_input || 0) + (taskSum.stalled_suspect || 0);
+        const netBar = `
+          <div class="node-net">
+            <span>proxy: <b>${fmtMs(health.proxy_rtt_ms)}</b></span>
+            <span>direct: <b>${fmtMs(health.direct_rtt_ms)}</b></span>
+            <span>wss: <b>${fmtMs(n.ws_rtt_ms)}</b></span>
+            <span>重连: <b>${n.reconnect_count ?? 0}</b></span>
+            <span>任务: <b style="color:${taskWarn ? "var(--amber)" : "var(--text)"}">${n.active_tasks ?? 0}${taskWarn ? " ⚠" : ""}</b></span>
+          </div>`;
+
+        const issuesHtml = issues.length ? `
+          <div class="node-issues ${issues.some(i => i.level === "error") ? "" : "warn-only"}">
+            ${issues.slice(0, 4).map(i => `
+              <div class="issue-line">
+                <strong>[${esc(i.layer || "")}]</strong> ${esc(i.message || "")}
+                ${i.fix_hint ? `<div><span class="issue-fix">${esc(i.fix_hint)}</span></div>` : ""}
+              </div>`).join("")}
+          </div>` : "";
+
         return `
-          <div class="node-card ${isFallback ? "warn" : ""}">
+          <div class="node-card ${cardCls}">
             <div class="node-top">
-              <div class="node-name"><span class="dot ${online ? "dot-on" : "dot-off"}"></span>${esc(n.node_id)}</div>
+              <div class="node-name"><span class="dot ${online ? "dot-on" : "dot-off"}"></span>${esc(n.node_id)} ${verBadge} ${supBadge}</div>
               ${viaBadge}
             </div>
             <div class="node-meta">
@@ -292,7 +383,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <div>在线时长: <strong class="mono">${online ? fmtDur(n.uptime_sec) : "-"}</strong></div>
               <div>最近心跳: <strong class="mono">${n.last_seen_sec_ago != null ? n.last_seen_sec_ago + "s 前" : "-"}</strong></div>
             </div>
+            ${netBar}
             <div class="tags">${termTag}${sshTags || '<span class="badge b-muted">无 SSH 托管</span>'}</div>
+            ${issuesHtml}
           </div>`;
       }).join("");
 
@@ -356,6 +449,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function runDoctor() {
+      const btn = document.getElementById("doctorBtn");
+      btn.disabled = true;
+      btn.textContent = "体检中...";
+      try {
+        const res = await fetch("/api/doctor", { method: "POST", credentials: "same-origin" });
+        if (res.status === 401) { window.location.reload(); return; }
+        await fetchStatus();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "全链路体检";
+      }
+    }
+
     function resetTimer() {
       clearInterval(timer);
       if (autoRefresh) {
@@ -363,6 +470,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    document.getElementById("doctorBtn").addEventListener("click", runDoctor);
     document.getElementById("refreshBtn").addEventListener("click", fetchStatus);
     document.getElementById("autoBtn").addEventListener("click", () => {
       autoRefresh = !autoRefresh;

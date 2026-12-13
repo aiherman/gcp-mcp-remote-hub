@@ -1,0 +1,23 @@
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        openssh-client \
+        tmux \
+        ripgrep \
+        git \
+        procps \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY agent/requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+COPY agent/mac_agent.py /app/mac_agent.py
+
+ENV PYTHONUNBUFFERED=1 \
+    AGENT_LOG_DIR=/data/logs \
+    AGENT_TASK_DIR=/data/tasks
+
+ENTRYPOINT ["python3", "/app/mac_agent.py"]
+CMD ["/config/agent_config.yaml"]

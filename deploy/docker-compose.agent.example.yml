@@ -1,0 +1,20 @@
+services:
+  mcp-agent:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.agent
+    container_name: mcp-agent
+    restart: unless-stopped
+    # Use host network if connecting to LAN sing-box / local services on the NAS
+    network_mode: host
+    mem_limit: 1g
+    volumes:
+      - ./agent_config.yaml:/config/agent_config.yaml:ro
+      - ./data:/data
+      - ./workspace:/workspace
+      # Mount SSH keys read-only if this node connects to ssh_targets
+      - ~/.ssh:/root/.ssh:ro
+    environment:
+      - LOG_LEVEL=INFO
+      - AGENT_LOG_DIR=/data/logs
+      - AGENT_TASK_DIR=/data/tasks

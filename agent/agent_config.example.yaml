@@ -34,6 +34,19 @@ ssh_targets: {}
 proxy_fallback_direct: false
 proxy_fail_threshold: 3
 proxy_probe_interval: 30
+# Require N consecutive /healthz successes through proxy before switching back (anti-flap)
+proxy_recover_successes: 2
+# Optional max acceptable proxy /healthz RTT in ms (0 = unlimited)
+proxy_max_rtt_ms: 0
 fallback_dns_servers:
   - 1.1.1.1
   - 8.8.8.8
+
+# Disk-backed streaming background task logs & liveness detection (v2.3.0)
+task_log_dir: ~/mcp-agent/tasks
+task_retention_count: 50
+task_retention_hours: 168
+task_stall_threshold_sec: 60
+
+# Cache TTL (seconds) for L6 SSH passwordless pre-checks during doctor telemetry
+ssh_check_cache_sec: 300

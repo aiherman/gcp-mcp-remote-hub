@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 agent_config.yaml
+nodes.yaml
+docker-compose.agent.yml
 *.pem
 *.key
 *.crt
