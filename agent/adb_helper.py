@@ -251,7 +251,7 @@ def cmd_devices(adb_bin: str, _args: argparse.Namespace) -> int:
             'echo "market=$(getprop ro.product.marketname)|model=$(getprop ro.product.model)'
             '|ver=$(getprop ro.build.version.release)|size=$(wm size 2>/dev/null | tail -n1 | awk \'{print $NF}\')'
             '|bat=$(dumpsys battery 2>/dev/null | awk -F: \'/level:/{gsub(/ /,"",$2);print $2;exit}\')'
-            '|tun=$(ip -o link show tun0 2>/dev/null | awk \'{print $2}\' | tr -d :)"'
+            '|tun=$(ip -o link show up 2>/dev/null | awk \'{gsub(/:/,"",$2); if ($2 ~ /^tun[0-9]+$/) {s=s (s?",":"") $2}} END{print s}\')"'
         )
         rc, out, err = _run_adb(adb_bin, ["shell", probe], serial=serial, timeout=8)
         if rc != 0:
