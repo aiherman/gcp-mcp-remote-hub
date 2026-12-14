@@ -49,8 +49,8 @@ logger = logging.getLogger("mcp-hub")
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-HUB_VERSION = "1.5.0"
-EXPECTED_AGENT_VERSION = os.getenv("EXPECTED_AGENT_VERSION", "2.4.0").strip()
+HUB_VERSION = "1.5.1"
+EXPECTED_AGENT_VERSION = os.getenv("EXPECTED_AGENT_VERSION", "2.4.1").strip()
 HUB_STARTED_AT = time.time()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://mcp.example.com").rstrip("/")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
@@ -67,8 +67,21 @@ MAX_OAUTH_CLIENTS = int(os.getenv("MAX_OAUTH_CLIENTS", "100"))
 AGENT_TOKENS_FILE = os.getenv("AGENT_TOKENS_FILE", "").strip()
 STATUS_COOKIE_NAME = "mcp_status_session"
 STATUS_COOKIE_TTL = 7 * 24 * 3600
+MCP_TOOL_PROFILE = os.getenv("MCP_TOOL_PROFILE", "full").strip().lower()
+MCP_DISABLED_TOOLS = {
+    t.strip() for t in os.getenv("MCP_DISABLED_TOOLS", "").split(",") if t.strip()
+}
+_MCP_PROFILE_EXCLUDES: dict[str, set[str]] = {
+    "full": set(),
+    "ops": {"fs_write", "fs_patch"},
+    "lean": {"iterm_send", "iterm_read", "get_audit_logs"},
+}
 
 AUDITED_TOOLS = {"iterm_send", "iterm_read", "exec_cli", "task_manage", "fs_read", "fs_write", "fs_search", "fs_patch"}
+
+
+def _compact_json(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
 def _parse_semver(version: str) -> tuple[int, int, int] | None:
@@ -403,7 +416,8 @@ class HubStore:
                     args_json TEXT NOT NULL,
                     ok INTEGER NOT NULL,
                     duration_ms INTEGER NOT NULL,
-                    output_preview TEXT NOT NULL
+                    output_preview TEXT NOT NULL,
+                    response_chars INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_node ON audit_logs(node_id, ts DESC);
@@ -414,6 +428,9 @@ class HubStore:
                 );
                 """
             )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_logs)").fetchall()}
+            if "response_chars" not in cols:
+                conn.execute("ALTER TABLE audit_logs ADD COLUMN response_chars INTEGER NOT NULL DEFAULT 0")
             static_id = os.getenv("STATIC_OAUTH_CLIENT_ID", "").strip()
             static_secret = os.getenv("STATIC_OAUTH_CLIENT_SECRET", "").strip()
             if static_id and static_secret:
@@ -595,15 +612,17 @@ class HubStore:
             "%Y-%m-%dT%H:%M:%SZ"
         )
         args_str = _preview(redact_secrets(json.dumps(args, ensure_ascii=False)), 2000)
-        out_str = _preview(redact_secrets(output_text), 500)
+        redacted_out = redact_secrets(output_text)
+        response_chars = len(redacted_out)
+        out_str = _preview(redacted_out, 500)
         self._audit_write_count += 1
         with self._conn() as conn:
             conn.execute(
                 """
-                INSERT INTO audit_logs (ts, ts_iso, node_id, tool_name, args_json, ok, duration_ms, output_preview)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO audit_logs (ts, ts_iso, node_id, tool_name, args_json, ok, duration_ms, output_preview, response_chars)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (now, ts_iso, node_id, tool_name, args_str, 1 if ok else 0, duration_ms, out_str),
+                (now, ts_iso, node_id, tool_name, args_str, 1 if ok else 0, duration_ms, out_str, response_chars),
             )
             if self._audit_write_count % 50 == 0:
                 conn.execute(
@@ -635,7 +654,7 @@ class HubStore:
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
-            SELECT id, ts_iso, node_id, tool_name, args_json, ok, duration_ms, output_preview
+            SELECT id, ts_iso, node_id, tool_name, args_json, ok, duration_ms, output_preview, response_chars
             FROM audit_logs
             {where}
             ORDER BY id DESC
@@ -650,6 +669,7 @@ class HubStore:
                 parsed_args = json.loads(r["args_json"])
             except Exception:
                 parsed_args = r["args_json"]
+            resp_chars = int(r["response_chars"] or 0)
             results.append(
                 {
                     "id": r["id"],
@@ -659,6 +679,8 @@ class HubStore:
                     "args": parsed_args,
                     "ok": bool(r["ok"]),
                     "duration_ms": r["duration_ms"],
+                    "response_chars": resp_chars,
+                    "est_tokens": (resp_chars + 3) // 4,
                     "output_preview": r["output_preview"],
                 }
             )
@@ -669,14 +691,30 @@ class HubStore:
         with self._conn() as conn:
             total_rows = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
             row24 = conn.execute(
-                "SELECT COUNT(*) AS total, COALESCE(SUM(ok), 0) AS ok_cnt FROM audit_logs WHERE ts >= ?",
+                """
+                SELECT COUNT(*) AS total,
+                       COALESCE(SUM(ok), 0) AS ok_cnt,
+                       COALESCE(SUM(response_chars), 0) AS chars_24h,
+                       COALESCE(SUM(CASE WHEN response_chars > 8192 THEN 1 ELSE 0 END), 0) AS large_calls
+                FROM audit_logs
+                WHERE ts >= ?
+                """,
                 (since,),
             ).fetchone()
         db_size_kb = round(self.db_path.stat().st_size / 1024, 1) if self.db_path.exists() else 0.0
+        total_24 = int(row24["total"])
+        chars_24 = int(row24["chars_24h"])
         return {
             "total_audit_rows": int(total_rows),
             "db_size_kb": db_size_kb,
-            "stats_24h": {"total": int(row24["total"]), "ok": int(row24["ok_cnt"])},
+            "stats_24h": {
+                "total": total_24,
+                "ok": int(row24["ok_cnt"]),
+                "chars_24h": chars_24,
+                "est_tokens_24h": (chars_24 + 3) // 4,
+                "avg_chars_24h": (chars_24 // total_24) if total_24 else 0,
+                "large_calls_24h": int(row24["large_calls"]),
+            },
         }
 
 
@@ -694,6 +732,7 @@ class AgentSession:
     config_sha256: str = ""
     capabilities: list[str] = field(default_factory=list)
     ssh_targets: list[str] = field(default_factory=list)
+    presets: list[str] = field(default_factory=list)
     ws_rtt_ms: float | None = None
     reconnect_count: int = 0
     last_disconnect_reason: str = ""
@@ -720,6 +759,7 @@ class DeviceRegistry:
             "config_sha256": session.config_sha256,
             "capabilities": list(session.capabilities),
             "ssh_targets": list(session.ssh_targets),
+            "presets": list(session.presets),
             "ws_rtt_ms": session.ws_rtt_ms,
             "reconnect_count": session.reconnect_count,
             "last_disconnect_reason": session.last_disconnect_reason,
@@ -761,6 +801,8 @@ class DeviceRegistry:
                 sess.capabilities = [str(c) for c in data["capabilities"]]
             if "ssh_targets" in data and isinstance(data["ssh_targets"], list):
                 sess.ssh_targets = [str(t) for t in data["ssh_targets"]]
+            if "presets" in data and isinstance(data["presets"], list):
+                sess.presets = [str(p) for p in data["presets"]]
             if "agent_version" in data and data["agent_version"]:
                 sess.agent_version = str(data["agent_version"])
             if "supervisor" in data and data["supervisor"]:
@@ -818,27 +860,28 @@ class DeviceRegistry:
                     and EXPECTED_AGENT_VERSION
                     and sess.agent_version != EXPECTED_AGENT_VERSION
                 )
-                result.append(
-                    {
-                        "node_id": nid,
-                        "status": "online",
-                        "hostname": sess.hostname,
-                        "platform": sess.platform,
-                        "agent_version": sess.agent_version,
-                        "version_drift": drift,
-                        "supervisor": sess.supervisor,
-                        "config_sha256": sess.config_sha256,
-                        "capabilities": sess.capabilities,
-                        "ssh_targets": sess.ssh_targets,
-                        "ws_rtt_ms": sess.ws_rtt_ms,
-                        "reconnect_count": sess.reconnect_count,
-                        "last_disconnect_reason": sess.last_disconnect_reason,
-                        "active_tasks": sess.active_tasks,
-                        "health": sess.health,
-                        "uptime_sec": int(now - sess.connected_at),
-                        "last_seen_sec_ago": int(now - sess.last_seen),
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "node_id": nid,
+                    "status": "online",
+                    "hostname": sess.hostname,
+                    "platform": sess.platform,
+                    "agent_version": sess.agent_version,
+                    "version_drift": drift,
+                    "supervisor": sess.supervisor,
+                    "config_sha256": sess.config_sha256,
+                    "capabilities": sess.capabilities,
+                    "ssh_targets": sess.ssh_targets,
+                    "ws_rtt_ms": sess.ws_rtt_ms,
+                    "reconnect_count": sess.reconnect_count,
+                    "last_disconnect_reason": sess.last_disconnect_reason,
+                    "active_tasks": sess.active_tasks,
+                    "health": sess.health,
+                    "uptime_sec": int(now - sess.connected_at),
+                    "last_seen_sec_ago": int(now - sess.last_seen),
+                }
+                if sess.presets:
+                    entry["presets"] = list(sess.presets)
+                result.append(entry)
             else:
                 meta = self.last_known.get(nid, {})
                 result.append(
@@ -897,79 +940,28 @@ class DeviceRegistry:
 MCP_TOOLS = [
     {
         "name": "list_nodes",
-        "description": (
-            "List all registered personal machines (e.g. mac-mini, nas-q4, mbp), their online/offline status, "
-            "agent version & drift, supervisor, RTT/reconnect telemetry, health summary, and SSH targets. "
-            "Set detail='pulse' for a 1-hop ambient workspace snapshot (active tasks, tmux sessions, git repos, optional ports)."
-        ),
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
+        "description": "List nodes (status, version, health, ssh_targets, presets). Set detail='pulse' for 1-hop tasks/tmux/git snapshot.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "detail": {
-                    "type": "string",
-                    "enum": ["basic", "pulse"],
-                    "default": "basic",
-                    "description": "'basic' returns registry/telemetry only; 'pulse' queries online nodes in parallel for live workspace state.",
-                },
-                "node_id": {
-                    "type": "string",
-                    "description": "Optional single node_id to inspect (recommended with detail='pulse' to minimize latency and tokens).",
-                },
-                "include_git": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "When detail='pulse', include git branch and dirty file count for repos under allowed_roots.",
-                },
-                "include_ports": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "When detail='pulse', include listening TCP ports (off by default to keep pulse fast).",
-                },
+                "detail": {"type": "string", "enum": ["summary", "pulse"], "default": "summary"},
+                "node_id": {"type": "string"},
+                "include_ports": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "cluster_doctor",
-        "description": (
-            "Run 7-layer full-link diagnostics across the Hub (Origin CA cert expiry, uptime, DB, version drift) "
-            "and online nodes (L1 runtime/version/supervisor, L2 DNS/FakeIP, L3 proxy vs direct /healthz RTT, "
-            "L4 TLS, L5 WSS RTT/reconnects/tasks, L6 SSH passwordless key checks with exact fix hints)."
-        ),
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": True,
-        },
+        "description": "7-layer diagnostics on Hub (TLS, drift) and online nodes (DNS, proxy/direct RTT, WSS, SSH).",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "node_id": {
-                    "type": "string",
-                    "description": "Optional single node_id to inspect; omit to diagnose all nodes.",
-                },
-                "check_ssh": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Whether to run passwordless SSH pre-checks on configured ssh_targets.",
-                },
-                "check_network": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Whether to probe DNS, proxy vs direct /healthz RTT, and TLS.",
-                },
-                "force": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Bypass SSH check cache and force fresh probes.",
-                },
+                "node_id": {"type": "string"},
+                "check_ssh": {"type": "boolean", "default": True},
+                "check_network": {"type": "boolean", "default": True},
             },
             "additionalProperties": False,
         },
@@ -977,127 +969,52 @@ MCP_TOOLS = [
     {
         "name": "exec_cli",
         "description": (
-            "Primary tool for executing CLI commands, multi-line scripts, or SSH commands via ssh_target "
-            "(e.g. 'gz-relay', 'home-nas'). Supports explicit shell ('bash' or 'zsh'), background=true "
-            "for long-running or interactive-prompt commands (managed via task_manage), and promote_on_timeout=true "
-            "to keep slow foreground commands running as a background task instead of killing them."
+            "Run shell command or named preset on a node/ssh_target. "
+            "Output defaults to 8KB (ANSI/progress stripped, oversized logs spilled to disk). "
+            "Use grep/tail_lines for noisy logs; background/promote_on_timeout for long jobs."
         ),
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "idempotentHint": False,
-            "openWorldHint": True,
-        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "node_id": {"type": "string", "description": "Agent node ID, e.g. 'mac-mini', 'nas-q4', or 'mbp'."},
-                "command": {"type": "string", "description": "Shell command or script to execute."},
-                "ssh_target": {
-                    "type": "string",
-                    "description": "Optional SSH target alias defined on the agent (e.g. 'gz-relay', 'home-nas').",
-                },
-                "shell": {
-                    "type": "string",
-                    "enum": ["bash", "zsh"],
-                    "description": "Optional local shell override. Use 'bash' for Linux-style scripts with # comments or 0-based arrays.",
-                },
-                "cwd": {"type": "string", "description": "Optional working directory (local execution only)."},
-                "timeout": {
-                    "type": "integer",
-                    "default": 30,
-                    "minimum": 1,
-                    "maximum": 120,
-                    "description": "Execution timeout in seconds (foreground mode).",
-                },
-                "background": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If true, start asynchronously and return a task_id for task_manage.",
-                },
-                "promote_on_timeout": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If true in foreground mode, promote to a background task on timeout instead of killing it.",
-                },
+                "node_id": {"type": "string"},
+                "command": {"type": "string", "description": "Shell command (required unless preset set)."},
+                "preset": {"type": "string", "description": "Named preset from node's presets."},
+                "ssh_target": {"type": "string"},
+                "cwd": {"type": "string"},
+                "shell": {"type": "string", "enum": ["bash", "zsh"]},
+                "timeout": {"type": "integer", "default": 30, "minimum": 1, "maximum": 120},
+                "background": {"type": "boolean", "default": False},
+                "promote_on_timeout": {"type": "boolean", "default": False},
+                "grep": {"type": "string", "description": "Regex filter applied before truncation."},
+                "tail_lines": {"type": "integer", "minimum": 1, "maximum": 2000},
+                "max_bytes": {"type": "integer", "default": 8192, "minimum": 512, "maximum": 65536},
+                "raw": {"type": "boolean", "default": False},
             },
-            "required": ["node_id", "command"],
+            "required": ["node_id"],
             "additionalProperties": False,
         },
     },
     {
         "name": "task_manage",
-        "description": (
-            "Manage disk-backed background tasks launched via exec_cli(background=true): list tasks, "
-            "inspect 5-state liveness (running_active/running_quiet_busy/waiting_input_suspect/stalled_suspect/exited), "
-            "read incrementally via byte offset (with Head+Tail burst folding), inspect earlier output via start_line/end_line or grep, "
-            "wait efficiently with action='wait' (wait_sec, until_regex), send stdin, or kill the entire process group."
-        ),
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "idempotentHint": False,
-            "openWorldHint": False,
-        },
+        "description": "Manage background tasks: list, status, read (offset/lines/grep), wait (event-driven), stdin, kill.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "node_id": {"type": "string", "description": "Target device ID, e.g. 'mac-mini' or 'nas-q4'."},
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "status", "read", "wait", "stdin", "kill"],
-                    "description": "Operation to perform on background tasks.",
-                },
-                "task_id": {
-                    "type": "string",
-                    "description": "Background task ID returned by exec_cli. Required for status/read/wait/stdin/kill.",
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Byte offset cursor (pass previous next_offset) for lossless incremental read/wait.",
-                },
-                "start_line": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Optional 1-indexed start line for historical log range inspection (action='read').",
-                },
-                "end_line": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Optional 1-indexed inclusive end line for historical log range inspection (action='read').",
-                },
-                "grep": {
-                    "type": "string",
-                    "description": "Optional regex/substring filter across the full persisted log (action='read').",
-                },
-                "wait_sec": {
-                    "type": "integer",
-                    "default": 25,
-                    "minimum": 1,
-                    "maximum": 55,
-                    "description": "Max seconds to block waiting for exit/output/prompt/regex (action='wait').",
-                },
-                "until_regex": {
-                    "type": "string",
-                    "description": "Optional regex that wakes action='wait' immediately when matched in new output.",
-                },
-                "input_text": {
-                    "type": "string",
-                    "description": "Text to write to process stdin (used when action='stdin').",
-                },
-                "press_enter": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Append newline after input_text when action='stdin'.",
-                },
-                "tail_lines": {
-                    "type": "integer",
-                    "default": 80,
-                    "minimum": 1,
-                    "maximum": 300,
-                    "description": "Number of trailing/matched lines to return when action='read', 'wait', or 'stdin'.",
-                },
+                "node_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["list", "status", "read", "wait", "stdin", "kill"]},
+                "task_id": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+                "tail_lines": {"type": "integer", "default": 80, "minimum": 1, "maximum": 500},
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1},
+                "grep": {"type": "string"},
+                "wait_sec": {"type": "integer", "default": 25, "minimum": 1, "maximum": 55},
+                "until_regex": {"type": "string"},
+                "max_bytes": {"type": "integer", "default": 8192, "minimum": 1024, "maximum": 65536},
+                "input_text": {"type": "string"},
+                "press_enter": {"type": "boolean", "default": True},
             },
             "required": ["node_id", "action"],
             "additionalProperties": False,
@@ -1105,60 +1022,21 @@ MCP_TOOLS = [
     },
     {
         "name": "iterm_send",
-        "description": (
-            "Send text or a control character to a persistent tmux/iTerm2 session. Supports Bracketed Paste "
-            "(paste_mode) for multi-line/TUI inputs and optional wait_sec/until_regex to block and return the "
-            "updated screen snapshot in a single round-trip. Do not pass command and control_char together."
-        ),
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "idempotentHint": False,
-            "openWorldHint": True,
-        },
+        "description": "Send command or Ctrl key to persistent tmux/iTerm2/Terminal session. Supports bracketed paste and 1-hop wait_sec/until_regex.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "node_id": {"type": "string", "description": "Target device ID, e.g. 'mac-mini' or 'mbp'."},
-                "command": {"type": "string", "description": "Text or shell command to type into the terminal session."},
-                "session_name": {
-                    "type": "string",
-                    "description": "Named session/tab (created if missing; defaults to dedicated 'mcp' session).",
-                },
-                "press_enter": {"type": "boolean", "default": True, "description": "Append Enter to execute."},
-                "control_char": {
-                    "type": "string",
-                    "description": "Optional single control letter (e.g. 'c' for Ctrl+C, 'd' for Ctrl+D, 'z' for Ctrl+Z).",
-                },
-                "paste_mode": {
-                    "type": "string",
-                    "enum": ["auto", "bracketed", "raw"],
-                    "default": "auto",
-                    "description": "'auto' uses Bracketed Paste for multi-line or >200 char inputs; 'bracketed' forces it; 'raw' sends literal keys.",
-                },
-                "wait_sec": {
-                    "type": "integer",
-                    "default": 0,
-                    "minimum": 0,
-                    "maximum": 45,
-                    "description": "If >0, wait up to N seconds for until_regex or output settle, then return trailing screen lines in the same call.",
-                },
-                "until_regex": {
-                    "type": "string",
-                    "description": "Optional regex that wakes wait_sec immediately when matched in updated pane output.",
-                },
-                "tail_lines": {
-                    "type": "integer",
-                    "default": 60,
-                    "minimum": 1,
-                    "maximum": 300,
-                    "description": "Trailing screen lines to return when wait_sec > 0.",
-                },
-                "strip_ansi": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Strip ANSI escape sequences from returned screen lines.",
-                },
+                "node_id": {"type": "string"},
+                "command": {"type": "string"},
+                "session_name": {"type": "string", "default": "mcp"},
+                "press_enter": {"type": "boolean", "default": True},
+                "control_char": {"type": "string"},
+                "paste_mode": {"type": "string", "enum": ["auto", "bracketed", "raw"], "default": "auto"},
+                "wait_sec": {"type": "integer", "default": 0, "minimum": 0, "maximum": 45},
+                "until_regex": {"type": "string"},
+                "tail_lines": {"type": "integer", "default": 60, "minimum": 1, "maximum": 300},
+                "strip_ansi": {"type": "boolean", "default": True},
             },
             "required": ["node_id"],
             "additionalProperties": False,
@@ -1166,38 +1044,16 @@ MCP_TOOLS = [
     },
     {
         "name": "iterm_read",
-        "description": "Read the last N lines of terminal output from a tmux/iTerm2 session on a target node.",
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
+        "description": "Read recent visible lines from a persistent terminal session (ANSI-stripped by default).",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "node_id": {"type": "string", "description": "Target device ID, e.g. 'mac-mini' or 'mbp'."},
-                "session_name": {
-                    "type": "string",
-                    "description": "Named session/tab (defaults to dedicated 'mcp' session).",
-                },
-                "lines": {
-                    "type": "integer",
-                    "default": 60,
-                    "minimum": 1,
-                    "maximum": 300,
-                    "description": "Number of trailing screen/scrollback lines to return.",
-                },
-                "strip_ansi": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Strip ANSI escape sequences from returned screen lines.",
-                },
-                "trim": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Trim trailing blank lines from captured output.",
-                },
+                "node_id": {"type": "string"},
+                "session_name": {"type": "string", "default": "mcp"},
+                "lines": {"type": "integer", "default": 60, "minimum": 1, "maximum": 300},
+                "strip_ansi": {"type": "boolean", "default": True},
+                "trim": {"type": "boolean", "default": True},
             },
             "required": ["node_id"],
             "additionalProperties": False,
@@ -1205,46 +1061,18 @@ MCP_TOOLS = [
     },
     {
         "name": "fs_read",
-        "description": (
-            "Read one or multiple UTF-8 files within allowed_roots (OOM-safe, secret-redacted). "
-            "Pass either 'path' (single file) or 'paths' (batch up to 15 files with fair byte budget & binary/10MB guard). "
-            "Use mode='outline' to return only class/function signatures and line ranges."
-        ),
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
+        "description": "Read file(s) in allowed_roots or spilled logs. Supports batch paths (<=15) and mode='outline'.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "node_id": {"type": "string", "description": "Target device ID."},
-                "path": {"type": "string", "description": "Single file path (absolute or ~-prefixed). Mutually exclusive with 'paths'."},
-                "start_line": {"type": "integer", "minimum": 1, "description": "Optional 1-indexed start line (single-file mode)."},
-                "end_line": {"type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive end line (single-file mode)."},
-                "paths": {
-                    "type": "array",
-                    "maxItems": 15,
-                    "description": "Batch read specification (up to 15 files). Mutually exclusive with 'path'.",
-                    "items": {
-                        "type": "object",
-                        "required": ["path"],
-                        "properties": {
-                            "path": {"type": "string"},
-                            "start_line": {"type": "integer", "minimum": 1},
-                            "end_line": {"type": "integer", "minimum": 1},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": ["content", "outline"],
-                    "default": "content",
-                    "description": "'content' returns text; 'outline' returns structural symbols (classes/functions/headings) with line ranges.",
-                },
-                "max_bytes": {"type": "integer", "default": 32768, "minimum": 1, "maximum": 131072},
+                "node_id": {"type": "string"},
+                "path": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 15},
+                "mode": {"type": "string", "enum": ["content", "outline"], "default": "content"},
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1},
+                "max_bytes": {"type": "integer", "default": 16384, "minimum": 1, "maximum": 131072},
             },
             "required": ["node_id"],
             "additionalProperties": False,
@@ -1252,19 +1080,14 @@ MCP_TOOLS = [
     },
     {
         "name": "fs_write",
-        "description": "Write or append UTF-8 text to a file within the agent's allowed workspace directories.",
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "idempotentHint": False,
-            "openWorldHint": False,
-        },
+        "description": "Create, overwrite, or append a text file inside allowed_roots.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "node_id": {"type": "string", "description": "Target device ID."},
-                "path": {"type": "string", "description": "Absolute or ~-prefixed file path."},
-                "content": {"type": "string", "description": "Text content to write."},
+                "node_id": {"type": "string"},
+                "path": {"type": "string"},
+                "content": {"type": "string"},
                 "append": {"type": "boolean", "default": False},
             },
             "required": ["node_id", "path", "content"],
@@ -1273,56 +1096,41 @@ MCP_TOOLS = [
     },
     {
         "name": "fs_search",
-        "description": "Search code or text using ripgrep (rg) within the agent's allowed workspace directories. Denied sensitive file patterns are excluded.",
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
+        "description": "Search text/regex in allowed_roots or spilled logs via ripgrep.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "node_id": {"type": "string", "description": "Target device ID, e.g. 'cloud-dev' or 'mac-mini'."},
-                "query": {"type": "string", "description": "Regex or literal search pattern."},
-                "path": {"type": "string", "description": "Directory or file path within allowed_roots."},
-                "glob": {"type": "string", "description": "Optional file glob filter, e.g. '*.py'."},
-                "fixed_strings": {"type": "boolean", "default": False, "description": "Treat query as a literal string instead of regex."},
+                "node_id": {"type": "string"},
+                "path": {"type": "string"},
+                "query": {"type": "string"},
+                "glob": {"type": "string"},
+                "fixed_strings": {"type": "boolean", "default": False},
                 "max_results": {"type": "integer", "default": 50, "minimum": 1, "maximum": 200},
             },
-            "required": ["node_id", "query", "path"],
+            "required": ["node_id", "path", "query"],
             "additionalProperties": False,
         },
     },
     {
         "name": "fs_patch",
-        "description": (
-            "Apply atomic, permission/BOM/EOL-preserving search-and-replace patches within allowed_roots and return unified diffs. "
-            "Supports multi-file 'edits' (2PC all-or-nothing), optional 'verify_cmd' with automatic rollback on failure, "
-            "indentation-tolerant 'fuzzy_match', optimistic 'expected_sha256', pre-edit 'checkpoint', and 'dry_run'."
-        ),
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "idempotentHint": False,
-            "openWorldHint": False,
-        },
+        "description": "Atomic 2PC search-and-replace on 1+ files (edits<=20). Supports fuzzy_match, dry_run, checkpoint, verify_cmd auto-rollback.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "node_id": {"type": "string", "description": "Target device ID, e.g. 'cloud-dev' or 'mac-mini'."},
-                "path": {"type": "string", "description": "Single file path. Mutually exclusive with 'edits'."},
-                "old_text": {"type": "string", "description": "Exact existing text block to replace (single-file mode)."},
-                "new_text": {"type": "string", "description": "Replacement text block (single-file mode)."},
-                "replace_all": {"type": "boolean", "default": False, "description": "Replace all occurrences (single-file mode)."},
-                "expected_sha256": {"type": "string", "description": "Optional SHA-256 hex digest for optimistic concurrency check (single-file mode)."},
+                "node_id": {"type": "string"},
+                "path": {"type": "string"},
+                "old_text": {"type": "string"},
+                "new_text": {"type": "string"},
+                "replace_all": {"type": "boolean", "default": False},
+                "expected_sha256": {"type": "string"},
                 "edits": {
                     "type": "array",
+                    "minItems": 1,
                     "maxItems": 20,
-                    "description": "Multi-file atomic patch list (2PC: validated in memory first; zero files written if any edit fails).",
                     "items": {
                         "type": "object",
-                        "required": ["path", "old_text", "new_text"],
                         "properties": {
                             "path": {"type": "string"},
                             "old_text": {"type": "string"},
@@ -1330,39 +1138,16 @@ MCP_TOOLS = [
                             "replace_all": {"type": "boolean", "default": False},
                             "expected_sha256": {"type": "string"},
                         },
+                        "required": ["path", "old_text", "new_text"],
                         "additionalProperties": False,
                     },
                 },
-                "fuzzy_match": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If exact match fails, retry with line-ending and leading-indentation normalization (still requires unique match).",
-                },
-                "verify_cmd": {
-                    "type": "string",
-                    "description": "Optional verification command run after writing. On non-zero exit or timeout, all modified files are automatically rolled back.",
-                },
-                "verify_cwd": {
-                    "type": "string",
-                    "description": "Optional working directory within allowed_roots for verify_cmd (defaults to first edited file's parent).",
-                },
-                "verify_timeout": {
-                    "type": "integer",
-                    "default": 30,
-                    "minimum": 1,
-                    "maximum": 60,
-                    "description": "Timeout in seconds for verify_cmd.",
-                },
-                "checkpoint": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If true, snapshot pre-edit state before writing and return checkpoint ref.",
-                },
-                "dry_run": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If true, validate all matches and return unified diffs without writing to disk.",
-                },
+                "fuzzy_match": {"type": "boolean", "default": False},
+                "dry_run": {"type": "boolean", "default": False},
+                "checkpoint": {"type": "boolean", "default": False},
+                "verify_cmd": {"type": "string"},
+                "verify_cwd": {"type": "string"},
+                "verify_timeout": {"type": "integer", "default": 30, "minimum": 1, "maximum": 60},
             },
             "required": ["node_id"],
             "additionalProperties": False,
@@ -1370,96 +1155,62 @@ MCP_TOOLS = [
     },
     {
         "name": "get_audit_logs",
-        "description": (
-            "Query recent command and tool execution history stored on the GCP Hub SQLite audit_logs table. "
-            "Supports filtering by node_id, tool_name, or errors only."
-        ),
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
+        "description": "Query Hub SQLite audit logs (redacted args, duration, response_chars/est_tokens, output preview).",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
-                "limit": {
-                    "type": "integer",
-                    "default": 20,
-                    "minimum": 1,
-                    "maximum": 100,
-                    "description": "Maximum number of recent records to return (newest first).",
-                },
-                "node_id": {"type": "string", "description": "Optional filter by device ID (e.g. 'mac-mini', 'nas-q4', 'mbp')."},
-                "tool_name": {
-                    "type": "string",
-                    "description": "Optional filter by tool name (e.g. 'exec_cli', 'task_manage', 'cluster_doctor', 'run_pipeline').",
-                },
-                "only_errors": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If true, return only failed executions.",
-                },
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+                "node_id": {"type": "string"},
+                "tool_name": {"type": "string"},
+                "only_errors": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "run_pipeline",
-        "description": (
-            "Execute an ordered sequence of 1-12 Hub tool calls in a single MCP round-trip (declarative, zero eval). "
-            "Supports cross-tool and cross-node workflows with '{{steps.<idxOrId>.text}}' or '{{steps.<idxOrId>.json.path}}' references. "
-            "Every step enforces full auth, write-freeze guard, secret redaction, and audit logging."
-        ),
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "idempotentHint": False,
-            "openWorldHint": True,
-        },
+        "description": "Chain 1-12 tool steps on Hub in 1 round-trip. Supports {{steps.<id>.text|json.<path>}} interpolation.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
-            "required": ["steps"],
             "properties": {
                 "steps": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 12,
-                    "description": "Ordered tool calls to execute sequentially.",
                     "items": {
                         "type": "object",
-                        "required": ["tool"],
                         "properties": {
-                            "id": {"type": "string", "description": "Optional alias (e.g. 'search') for '{{steps.search.json...}}'."},
-                            "tool": {"type": "string", "description": "Registered Hub tool name (recursive 'run_pipeline' is forbidden)."},
-                            "arguments": {"type": "object", "default": {}, "description": "Tool arguments; supports '{{steps.<idxOrId>.text}}' or '{{steps.<idxOrId>.json.field}}'."},
+                            "id": {"type": "string"},
+                            "tool": {"type": "string"},
+                            "arguments": {"type": "object", "default": {}},
                             "continue_on_error": {"type": "boolean", "default": False},
                         },
+                        "required": ["tool"],
                         "additionalProperties": False,
                     },
                 },
-                "stop_on_error": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Abort remaining steps on first failure unless the step sets continue_on_error=true.",
-                },
-                "return_all_steps": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "If false (default), return compact status summaries for intermediate steps and full output only for the final step.",
-                },
-                "max_output_chars": {
-                    "type": "integer",
-                    "default": 24000,
-                    "minimum": 1000,
-                    "maximum": 48000,
-                    "description": "Hard character cap for the combined pipeline response.",
-                },
+                "stop_on_error": {"type": "boolean", "default": True},
+                "return_all_steps": {"type": "boolean", "default": False},
+                "max_output_chars": {"type": "integer", "default": 10000, "minimum": 1000, "maximum": 48000},
             },
+            "required": ["steps"],
             "additionalProperties": False,
         },
     },
 ]
+
+
+def _active_mcp_tools() -> list[dict[str, Any]]:
+    excluded = set(_MCP_PROFILE_EXCLUDES.get(MCP_TOOL_PROFILE, set())) | set(MCP_DISABLED_TOOLS)
+    if not excluded:
+        return MCP_TOOLS
+    return [t for t in MCP_TOOLS if t["name"] not in excluded]
+
+
+def _enabled_tool_names() -> set[str]:
+    return {t["name"] for t in _active_mcp_tools()}
 
 # ---------------------------------------------------------------------------
 # FastAPI Application
@@ -2133,7 +1884,7 @@ async def _run_list_nodes(args: dict[str, Any], deadline_mono: float | None = No
         if nodes:
             await asyncio.gather(*(_attach_pulse(n) for n in nodes))
 
-    return True, json.dumps(nodes, ensure_ascii=False, indent=2)
+    return True, _compact_json(nodes)
 
 
 async def _execute_tool_call(
@@ -2144,6 +1895,14 @@ async def _execute_tool_call(
     in_pipeline: bool = False,
 ) -> tuple[bool, str, bool]:
     """Unified tool dispatcher returning (ok, text, is_unknown_tool)."""
+    all_known = {t["name"] for t in MCP_TOOLS}
+    if tool_name in all_known and tool_name not in _enabled_tool_names():
+        return (
+            False,
+            f"TOOL_DISABLED_BY_PROFILE: Tool '{tool_name}' is disabled by MCP_TOOL_PROFILE='{MCP_TOOL_PROFILE}' or MCP_DISABLED_TOOLS.",
+            False,
+        )
+
     if tool_name == "run_pipeline":
         if in_pipeline:
             return False, "RECURSIVE_PIPELINE_FORBIDDEN: Nested run_pipeline calls are not allowed.", False
@@ -2174,7 +1933,7 @@ async def _execute_tool_call(
             force=bool(args.get("force", False)),
         )
         duration_ms = int((time.monotonic() - t0) * 1000)
-        text = json.dumps(report, ensure_ascii=False, indent=2)
+        text = _compact_json(report)
         _schedule_audit_log(
             str(args.get("node_id") or "cluster"),
             "cluster_doctor",
@@ -2193,7 +1952,7 @@ async def _execute_tool_call(
             tool_name=args.get("tool_name"),
             only_errors=bool(args.get("only_errors", False)),
         )
-        return True, json.dumps(logs, ensure_ascii=False, indent=2), False
+        return True, _compact_json(logs), False
 
     if tool_name in AUDITED_TOOLS:
         node_id = str(args.get("node_id", "")).strip()
@@ -2236,7 +1995,7 @@ async def _execute_tool_call(
         ok = bool(res.get("ok", False))
         text = res.get("output") if ok else res.get("error", "Unknown agent error")
         if not isinstance(text, str):
-            text = json.dumps(text, ensure_ascii=False, indent=2)
+            text = _compact_json(text)
         text = redact_secrets(text)
         _schedule_audit_log(node_id, tool_name, args, ok, duration_ms, text)
         return ok, text, False
@@ -2251,7 +2010,7 @@ async def _run_pipeline(args: dict[str, Any]) -> tuple[bool, str]:
 
     stop_on_error = bool(args.get("stop_on_error", True))
     return_all_steps = bool(args.get("return_all_steps", False))
-    max_output_chars = max(1000, min(int(args.get("max_output_chars", 24000) or 24000), 48000))
+    max_output_chars = max(1000, min(int(args.get("max_output_chars", 10000) or 10000), 48000))
 
     t_start = time.monotonic()
     deadline = t_start + PIPELINE_MAX_TOTAL_TIMEOUT
@@ -2370,7 +2129,7 @@ async def _run_pipeline(args: dict[str, Any]) -> tuple[bool, str]:
         "duration_ms": total_ms,
         "steps": rendered_steps,
     }
-    text_out = redact_secrets(json.dumps(payload, ensure_ascii=False, indent=2))
+    text_out = redact_secrets(_compact_json(payload))
     if len(text_out) > max_output_chars:
         text_out = text_out[:max_output_chars] + f"\n...[truncated to {max_output_chars} chars]"
     _schedule_audit_log("pipeline", "run_pipeline", {"steps": len(steps)}, overall_ok, total_ms, text_out)
@@ -2411,14 +2170,10 @@ async def mcp_post(request: Request) -> Response:
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "gcp-mcp-remote-hub", "version": HUB_VERSION},
                 "instructions": (
-                    "Personal multi-device remote OS layer for Gemini Web. Routing rules: "
-                    "1) Call list_nodes(detail='pulse') for a 1-hop ambient snapshot (tasks, tmux, git, ports), "
-                    "or cluster_doctor for 7-layer full-link diagnostics. "
-                    "2) Use fs_read(paths=[...]) or mode='outline' to inspect codebases with minimal round-trips; "
-                    "use fs_patch(edits=[...], verify_cmd='...') for atomic multi-file edits with automatic rollback on failure. "
-                    "3) Use run_pipeline to chain 2-12 cross-tool or cross-node steps in a single round-trip. "
-                    "4) For long-running commands use exec_cli(background=true / promote_on_timeout=true) + task_manage(action='wait', offset=...). "
-                    "5) Use iterm_send(paste_mode='auto', wait_sec=N) for persistent TUI/human-handoff sessions."
+                    "Remote OS layer for Gemini Web. Minimize round-trips & output tokens: "
+                    "1) Batch multi-step ops in run_pipeline or compound shell commands (&&). "
+                    "2) For noisy logs (logcat/docker/builds), always pass grep/tail_lines on exec_cli or use node presets; inspect spilled log files via fs_read(start_line/end_line) or fs_search. "
+                    "3) Use list_nodes(detail='pulse') for 1-hop state, fs_read(paths/mode='outline') for code reading, fs_patch(edits/verify_cmd) for atomic edits, and exec_cli(background/promote_on_timeout) + task_manage(wait) for long jobs."
                 ),
             },
         )
@@ -2432,7 +2187,7 @@ async def mcp_post(request: Request) -> Response:
         return _jsonrpc_ok(req_id, {})
 
     if method == "tools/list":
-        return _jsonrpc_ok(req_id, {"tools": MCP_TOOLS})
+        return _jsonrpc_ok(req_id, {"tools": _active_mcp_tools()})
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "")
@@ -2494,6 +2249,7 @@ async def agent_ws(websocket: WebSocket) -> None:
         session.config_sha256 = str(hello.get("config_sha256", ""))
         session.capabilities = list(hello.get("capabilities", []))
         session.ssh_targets = list(hello.get("ssh_targets", []))
+        session.presets = list(hello.get("presets", []))
         session.active_tasks = int(hello.get("active_tasks", 0) or 0)
         session.reconnect_count = int(hello.get("reconnect_count", 0) or 0)
         session.last_disconnect_reason = str(hello.get("last_disconnect_reason", ""))

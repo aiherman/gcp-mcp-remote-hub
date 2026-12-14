@@ -140,7 +140,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="wrap">
     <header class="topbar">
       <div class="brand">
-        <h1>GCP MCP Hub 状态看板 <span id="hubVer" class="badge b-sky">v1.5.0</span></h1>
+        <h1>GCP MCP Hub 状态看板 <span id="hubVer" class="badge b-sky">v1.5.1</span></h1>
         <div class="brand-sub">运行监控与全链路体检 · 上次同步：<span id="lastSync" class="mono">-</span></div>
       </div>
       <div class="actions">
@@ -176,9 +176,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="bar"><div id="barOk" class="bar-ok" style="width:100%"></div><div id="barFail" class="bar-fail" style="width:0%"></div></div>
       </div>
       <div class="kpi">
-        <div class="kpi-lbl"><span>累计审计记录</span><span class="mono">SQLite WAL</span></div>
-        <div id="totalLogs" class="kpi-val" style="color:var(--sky);">-</div>
-        <div class="kpi-sub">保留上限 5,000 条（自动脱敏）</div>
+        <div class="kpi-lbl"><span>近 24h 回传估算 Token</span><span id="largeBadge" class="badge b-muted">-</span></div>
+        <div id="tok24h" class="kpi-val" style="color:var(--sky);">-</div>
+        <div id="totalLogsSub" class="kpi-sub mono">累计审计 - 条（自动脱敏）</div>
       </div>
     </section>
 
@@ -219,12 +219,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <table>
           <thead>
             <tr>
-              <th style="width:62px;">ID</th>
-              <th style="width:142px;">时间 (本地)</th>
-              <th style="width:100px;">节点</th>
-              <th style="width:118px;">工具</th>
-              <th style="width:66px;">状态</th>
-              <th style="width:82px;text-align:right;">耗时</th>
+              <th style="width:58px;">ID</th>
+              <th style="width:138px;">时间 (本地)</th>
+              <th style="width:96px;">节点</th>
+              <th style="width:112px;">工具</th>
+              <th style="width:62px;">状态</th>
+              <th style="width:76px;text-align:right;">耗时</th>
+              <th style="width:86px;text-align:right;">体量</th>
               <th>执行摘要</th>
             </tr>
           </thead>
@@ -263,7 +264,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const names = Array.isArray(args.steps) ? args.steps.map(s => s?.tool || "?").slice(0, 4).join(" -> ") : "";
         return `${n} steps${names ? ": " + names : ""}${n > 4 ? " ..." : ""}`;
       }
-      if (tool === "exec_cli") return (args.ssh_target ? `[ssh:${args.ssh_target}] ` : "") + (args.command || "");
+      if (tool === "exec_cli") {
+        const pfx = (args.ssh_target ? `[ssh:${args.ssh_target}] ` : "") + (args.preset ? `[preset:${args.preset}] ` : "");
+        const flt = [];
+        if (args.grep) flt.push(`grep=${args.grep}`);
+        if (args.tail_lines) flt.push(`tail=${args.tail_lines}`);
+        return `${pfx}${args.command || ""}${flt.length ? " (" + flt.join(", ") + ")" : ""}`.trim();
+      }
       if (tool === "task_manage") {
         const extra = [];
         if (args.offset != null) extra.push(`offset=${args.offset}`);
@@ -346,7 +353,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById("rateBadge").className = "badge " + (fail24 === 0 ? "b-green" : "b-amber");
       document.getElementById("barOk").style.width = (total24 ? (ok24 / total24 * 100) : 100) + "%";
       document.getElementById("barFail").style.width = (total24 ? (fail24 / total24 * 100) : 0) + "%";
-      document.getElementById("totalLogs").textContent = hub.total_audit_rows.toLocaleString();
+      const estTok = stats_24h.est_tokens_24h || 0;
+      const large24 = stats_24h.large_calls_24h || 0;
+      document.getElementById("tok24h").textContent = estTok >= 1000 ? `~${(estTok / 1000).toFixed(1)}k` : `~${estTok}`;
+      const lb = document.getElementById("largeBadge");
+      lb.textContent = large24 ? `大响应 ${large24} 次` : "体量正常";
+      lb.className = "badge " + (large24 >= 5 ? "b-rose" : large24 > 0 ? "b-amber" : "b-green");
+      document.getElementById("totalLogsSub").textContent = `累计审计 ${hub.total_audit_rows.toLocaleString()} 条 · 均 ${(stats_24h.avg_chars_24h || 0).toLocaleString()} chars`;
 
       const sel = document.getElementById("nodeSel");
       const curSel = sel.value;
@@ -451,6 +464,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById("logBody").innerHTML = list.map(r => {
         const open = expanded.has(r.id);
         const durCls = r.duration_ms >= 10000 ? "dur-slow" : r.duration_ms >= 3000 ? "dur-med" : "";
+        const rc = r.response_chars || 0;
+        const tok = r.est_tokens != null ? r.est_tokens : Math.ceil(rc / 4);
+        const sizeCls = rc > 20000 ? "dur-slow" : rc > 8192 ? "dur-med" : "";
+        const sizeLbl = rc >= 1000 ? `~${(tok / 1000).toFixed(1)}k` : `~${tok}`;
         return `
           <tr class="row ${r.ok ? "" : "fail"}" data-id="${r.id}">
             <td class="mono" style="color:var(--muted);">#${r.id}</td>
@@ -459,10 +476,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <td><span class="badge b-muted">${esc(r.tool_name)}</span></td>
             <td><span class="badge ${r.ok ? "b-green" : "b-rose"}">${r.ok ? "成功" : "失败"}</span></td>
             <td class="mono ${durCls}" style="text-align:right;white-space:nowrap;">${r.duration_ms} ms</td>
+            <td class="mono ${sizeCls}" style="text-align:right;white-space:nowrap;" title="${rc.toLocaleString()} chars">${sizeLbl} tok</td>
             <td class="cmd mono">${esc(summarizeArgs(r.tool_name, r.args))}</td>
           </tr>
           <tr class="detail ${open ? "open" : ""}">
-            <td colspan="7">
+            <td colspan="8">
               <div class="detail-grid">
                 <div class="pane"><div class="pane-t">调用参数 (已脱敏)</div><pre>${esc(JSON.stringify(r.args, null, 2))}</pre></div>
                 <div class="pane"><div class="pane-t">输出预览</div><pre style="color:${r.ok ? "#a7f3d0" : "#fda4af"}">${esc(r.output_preview)}</pre></div>
