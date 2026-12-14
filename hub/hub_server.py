@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-GCP Cloud MCP Hub (Control Plane) v1.4.0
+GCP Cloud MCP Hub (Control Plane) v1.5.0
 - OAuth 2.1 + PKCE (S256) + Dynamic Client Registration (RFC 7591, bounded) + Persistent Refresh Token
 - Streamable HTTP MCP endpoint (/mcp) compatible with Gemini Connected Apps
 - Authenticated WSS Device Registry (/agent/ws) with read timeout, X-Probe-Only & live telemetry sync
-- Non-blocking SQLite command audit log (audit_logs) with automatic secret redaction
-- 11 MCP tools with annotations, streaming task_manage (offset/grep/wait), and cluster_doctor
-- /status dashboard + /api/status + /api/doctor protected by ADMIN_PASSWORD cookie
+- Non-blocking SQLite command audit log (audit_logs) + persistent kv_settings (readonly_freeze)
+- 12 MCP tools with annotations: list_nodes(pulse), fs_read(batch/outline), fs_patch(2PC+rollback),
+  iterm_send(bracketed+wait), run_pipeline (Hub-side declarative orchestration), cluster_doctor
+- /status dashboard + /api/status + /api/doctor + /api/freeze protected by ADMIN_PASSWORD cookie
 - Origin CA certificate expiry inspection & agent version drift detection
 """
 
@@ -48,8 +49,8 @@ logger = logging.getLogger("mcp-hub")
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-HUB_VERSION = "1.4.0"
-EXPECTED_AGENT_VERSION = os.getenv("EXPECTED_AGENT_VERSION", "2.3.0").strip()
+HUB_VERSION = "1.5.0"
+EXPECTED_AGENT_VERSION = os.getenv("EXPECTED_AGENT_VERSION", "2.4.0").strip()
 HUB_STARTED_AT = time.time()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://mcp.example.com").rstrip("/")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
@@ -60,6 +61,7 @@ REFRESH_TOKEN_TTL = int(os.getenv("REFRESH_TOKEN_TTL", str(90 * 24 * 3600)))
 AUTH_CODE_TTL = int(os.getenv("AUTH_CODE_TTL", "300"))
 RPC_DEFAULT_TIMEOUT = float(os.getenv("RPC_DEFAULT_TIMEOUT", "45"))
 WS_READ_TIMEOUT = float(os.getenv("WS_READ_TIMEOUT", "90"))
+PIPELINE_MAX_TOTAL_TIMEOUT = float(os.getenv("PIPELINE_MAX_TOTAL_TIMEOUT", "75"))
 AUDIT_MAX_ROWS = int(os.getenv("AUDIT_MAX_ROWS", "5000"))
 MAX_OAUTH_CLIENTS = int(os.getenv("MAX_OAUTH_CLIENTS", "100"))
 AGENT_TOKENS_FILE = os.getenv("AGENT_TOKENS_FILE", "").strip()
@@ -67,6 +69,42 @@ STATUS_COOKIE_NAME = "mcp_status_session"
 STATUS_COOKIE_TTL = 7 * 24 * 3600
 
 AUDITED_TOOLS = {"iterm_send", "iterm_read", "exec_cli", "task_manage", "fs_read", "fs_write", "fs_search", "fs_patch"}
+
+
+def _parse_semver(version: str) -> tuple[int, int, int] | None:
+    m = re.match(r"^\s*v?(\d+)\.(\d+)\.(\d+)", str(version or ""))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def _requires_v24_agent(tool_name: str, args: dict[str, Any]) -> list[str]:
+    v15_params: list[str] = []
+    if tool_name == "fs_read":
+        if args.get("paths"):
+            v15_params.append("paths")
+        if str(args.get("mode", "content")).lower() == "outline":
+            v15_params.append("mode='outline'")
+    elif tool_name == "fs_patch":
+        for key in ("edits", "verify_cmd", "verify_cwd", "fuzzy_match", "expected_sha256", "checkpoint", "dry_run"):
+            if args.get(key):
+                v15_params.append(key)
+    elif tool_name == "iterm_send":
+        if int(args.get("wait_sec", 0) or 0) > 0:
+            v15_params.append("wait_sec")
+        if args.get("until_regex"):
+            v15_params.append("until_regex")
+        if str(args.get("paste_mode", "auto") or "auto").lower() != "auto":
+            v15_params.append("paste_mode")
+    return v15_params
+
+
+def _is_write_tool_call(tool_name: str, args: dict[str, Any]) -> bool:
+    if tool_name in ("exec_cli", "fs_write", "fs_patch", "iterm_send"):
+        return True
+    if tool_name == "task_manage":
+        return str(args.get("action", "")).strip().lower() in ("stdin", "kill")
+    return False
 
 _SECRET_KV_RE = re.compile(
     r'(?i)((?:agent_token|access_token|refresh_token|client_secret|admin_password|password|secret|api_key)\s*[:=]\s*["\']?)([^\s"\',}]+)'
@@ -369,6 +407,11 @@ class HubStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_node ON audit_logs(node_id, ts DESC);
+                CREATE TABLE IF NOT EXISTS kv_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
                 """
             )
             static_id = os.getenv("STATIC_OAUTH_CLIENT_ID", "").strip()
@@ -388,6 +431,29 @@ class HubStore:
                         int(time.time()),
                     ),
                 )
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._conn() as conn:
+            row = conn.execute("SELECT value FROM kv_settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, int(time.time())),
+            )
+
+    def is_readonly_freeze(self) -> bool:
+        return self.get_setting("readonly_freeze", "false").lower() in ("1", "true", "yes")
+
+    def set_readonly_freeze(self, enabled: bool) -> bool:
+        self.set_setting("readonly_freeze", "true" if enabled else "false")
+        return enabled
 
     def count_clients(self) -> int:
         with self._conn() as conn:
@@ -826,15 +892,15 @@ class DeviceRegistry:
 
 
 # ---------------------------------------------------------------------------
-# MCP Tool Definitions (11 tools with annotations)
+# MCP Tool Definitions (12 tools with annotations)
 # ---------------------------------------------------------------------------
 MCP_TOOLS = [
     {
         "name": "list_nodes",
         "description": (
             "List all registered personal machines (e.g. mac-mini, nas-q4, mbp), their online/offline status, "
-            "agent version & drift, supervisor (launchd/docker/systemd), RTT/reconnect telemetry, health summary, "
-            "capabilities, and configured SSH targets."
+            "agent version & drift, supervisor, RTT/reconnect telemetry, health summary, and SSH targets. "
+            "Set detail='pulse' for a 1-hop ambient workspace snapshot (active tasks, tmux sessions, git repos, optional ports)."
         ),
         "annotations": {
             "readOnlyHint": True,
@@ -842,7 +908,32 @@ MCP_TOOLS = [
             "idempotentHint": True,
             "openWorldHint": False,
         },
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "detail": {
+                    "type": "string",
+                    "enum": ["basic", "pulse"],
+                    "default": "basic",
+                    "description": "'basic' returns registry/telemetry only; 'pulse' queries online nodes in parallel for live workspace state.",
+                },
+                "node_id": {
+                    "type": "string",
+                    "description": "Optional single node_id to inspect (recommended with detail='pulse' to minimize latency and tokens).",
+                },
+                "include_git": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When detail='pulse', include git branch and dirty file count for repos under allowed_roots.",
+                },
+                "include_ports": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When detail='pulse', include listening TCP ports (off by default to keep pulse fast).",
+                },
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "cluster_doctor",
@@ -1015,8 +1106,9 @@ MCP_TOOLS = [
     {
         "name": "iterm_send",
         "description": (
-            "Send a command or control character to a persistent tmux/iTerm2 session for TUI or human-handoff workflows. "
-            "Always call iterm_read first to verify the shell prompt before sending commands. Do not pass command and control_char together."
+            "Send text or a control character to a persistent tmux/iTerm2 session. Supports Bracketed Paste "
+            "(paste_mode) for multi-line/TUI inputs and optional wait_sec/until_regex to block and return the "
+            "updated screen snapshot in a single round-trip. Do not pass command and control_char together."
         ),
         "annotations": {
             "readOnlyHint": False,
@@ -1033,10 +1125,39 @@ MCP_TOOLS = [
                     "type": "string",
                     "description": "Named session/tab (created if missing; defaults to dedicated 'mcp' session).",
                 },
-                "press_enter": {"type": "boolean", "default": True, "description": "Append newline to execute."},
+                "press_enter": {"type": "boolean", "default": True, "description": "Append Enter to execute."},
                 "control_char": {
                     "type": "string",
                     "description": "Optional single control letter (e.g. 'c' for Ctrl+C, 'd' for Ctrl+D, 'z' for Ctrl+Z).",
+                },
+                "paste_mode": {
+                    "type": "string",
+                    "enum": ["auto", "bracketed", "raw"],
+                    "default": "auto",
+                    "description": "'auto' uses Bracketed Paste for multi-line or >200 char inputs; 'bracketed' forces it; 'raw' sends literal keys.",
+                },
+                "wait_sec": {
+                    "type": "integer",
+                    "default": 0,
+                    "minimum": 0,
+                    "maximum": 45,
+                    "description": "If >0, wait up to N seconds for until_regex or output settle, then return trailing screen lines in the same call.",
+                },
+                "until_regex": {
+                    "type": "string",
+                    "description": "Optional regex that wakes wait_sec immediately when matched in updated pane output.",
+                },
+                "tail_lines": {
+                    "type": "integer",
+                    "default": 60,
+                    "minimum": 1,
+                    "maximum": 300,
+                    "description": "Trailing screen lines to return when wait_sec > 0.",
+                },
+                "strip_ansi": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Strip ANSI escape sequences from returned screen lines.",
                 },
             },
             "required": ["node_id"],
@@ -1067,6 +1188,16 @@ MCP_TOOLS = [
                     "maximum": 300,
                     "description": "Number of trailing screen/scrollback lines to return.",
                 },
+                "strip_ansi": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Strip ANSI escape sequences from returned screen lines.",
+                },
+                "trim": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Trim trailing blank lines from captured output.",
+                },
             },
             "required": ["node_id"],
             "additionalProperties": False,
@@ -1075,8 +1206,9 @@ MCP_TOOLS = [
     {
         "name": "fs_read",
         "description": (
-            "Read a UTF-8 text file within the agent's allowed workspace directories (streaming, OOM-safe). "
-            "Private keys and .env files are blocked; tokens are automatically redacted."
+            "Read one or multiple UTF-8 files within allowed_roots (OOM-safe, secret-redacted). "
+            "Pass either 'path' (single file) or 'paths' (batch up to 15 files with fair byte budget & binary/10MB guard). "
+            "Use mode='outline' to return only class/function signatures and line ranges."
         ),
         "annotations": {
             "readOnlyHint": True,
@@ -1088,12 +1220,33 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "node_id": {"type": "string", "description": "Target device ID."},
-                "path": {"type": "string", "description": "Absolute or ~-prefixed file path."},
-                "start_line": {"type": "integer", "minimum": 1, "description": "Optional 1-indexed start line for range reads."},
-                "end_line": {"type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive end line for range reads."},
+                "path": {"type": "string", "description": "Single file path (absolute or ~-prefixed). Mutually exclusive with 'paths'."},
+                "start_line": {"type": "integer", "minimum": 1, "description": "Optional 1-indexed start line (single-file mode)."},
+                "end_line": {"type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive end line (single-file mode)."},
+                "paths": {
+                    "type": "array",
+                    "maxItems": 15,
+                    "description": "Batch read specification (up to 15 files). Mutually exclusive with 'path'.",
+                    "items": {
+                        "type": "object",
+                        "required": ["path"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "start_line": {"type": "integer", "minimum": 1},
+                            "end_line": {"type": "integer", "minimum": 1},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["content", "outline"],
+                    "default": "content",
+                    "description": "'content' returns text; 'outline' returns structural symbols (classes/functions/headings) with line ranges.",
+                },
                 "max_bytes": {"type": "integer", "default": 32768, "minimum": 1, "maximum": 131072},
             },
-            "required": ["node_id", "path"],
+            "required": ["node_id"],
             "additionalProperties": False,
         },
     },
@@ -1143,7 +1296,11 @@ MCP_TOOLS = [
     },
     {
         "name": "fs_patch",
-        "description": "Apply a safe, atomic, permission-preserving search-and-replace patch to a UTF-8 file within allowed_roots and return a unified diff.",
+        "description": (
+            "Apply atomic, permission/BOM/EOL-preserving search-and-replace patches within allowed_roots and return unified diffs. "
+            "Supports multi-file 'edits' (2PC all-or-nothing), optional 'verify_cmd' with automatic rollback on failure, "
+            "indentation-tolerant 'fuzzy_match', optimistic 'expected_sha256', pre-edit 'checkpoint', and 'dry_run'."
+        ),
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": True,
@@ -1154,12 +1311,60 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "node_id": {"type": "string", "description": "Target device ID, e.g. 'cloud-dev' or 'mac-mini'."},
-                "path": {"type": "string", "description": "Absolute or ~-prefixed file path."},
-                "old_text": {"type": "string", "description": "Exact existing text block to replace."},
-                "new_text": {"type": "string", "description": "Replacement text block."},
-                "replace_all": {"type": "boolean", "default": False, "description": "Replace all occurrences (default requires unique match)."},
+                "path": {"type": "string", "description": "Single file path. Mutually exclusive with 'edits'."},
+                "old_text": {"type": "string", "description": "Exact existing text block to replace (single-file mode)."},
+                "new_text": {"type": "string", "description": "Replacement text block (single-file mode)."},
+                "replace_all": {"type": "boolean", "default": False, "description": "Replace all occurrences (single-file mode)."},
+                "expected_sha256": {"type": "string", "description": "Optional SHA-256 hex digest for optimistic concurrency check (single-file mode)."},
+                "edits": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "description": "Multi-file atomic patch list (2PC: validated in memory first; zero files written if any edit fails).",
+                    "items": {
+                        "type": "object",
+                        "required": ["path", "old_text", "new_text"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "old_text": {"type": "string"},
+                            "new_text": {"type": "string"},
+                            "replace_all": {"type": "boolean", "default": False},
+                            "expected_sha256": {"type": "string"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "fuzzy_match": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If exact match fails, retry with line-ending and leading-indentation normalization (still requires unique match).",
+                },
+                "verify_cmd": {
+                    "type": "string",
+                    "description": "Optional verification command run after writing. On non-zero exit or timeout, all modified files are automatically rolled back.",
+                },
+                "verify_cwd": {
+                    "type": "string",
+                    "description": "Optional working directory within allowed_roots for verify_cmd (defaults to first edited file's parent).",
+                },
+                "verify_timeout": {
+                    "type": "integer",
+                    "default": 30,
+                    "minimum": 1,
+                    "maximum": 60,
+                    "description": "Timeout in seconds for verify_cmd.",
+                },
+                "checkpoint": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, snapshot pre-edit state before writing and return checkpoint ref.",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, validate all matches and return unified diffs without writing to disk.",
+                },
             },
-            "required": ["node_id", "path", "old_text", "new_text"],
+            "required": ["node_id"],
             "additionalProperties": False,
         },
     },
@@ -1188,12 +1393,67 @@ MCP_TOOLS = [
                 "node_id": {"type": "string", "description": "Optional filter by device ID (e.g. 'mac-mini', 'nas-q4', 'mbp')."},
                 "tool_name": {
                     "type": "string",
-                    "description": "Optional filter by tool name (e.g. 'exec_cli', 'task_manage', 'cluster_doctor').",
+                    "description": "Optional filter by tool name (e.g. 'exec_cli', 'task_manage', 'cluster_doctor', 'run_pipeline').",
                 },
                 "only_errors": {
                     "type": "boolean",
                     "default": False,
                     "description": "If true, return only failed executions.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "run_pipeline",
+        "description": (
+            "Execute an ordered sequence of 1-12 Hub tool calls in a single MCP round-trip (declarative, zero eval). "
+            "Supports cross-tool and cross-node workflows with '{{steps.<idxOrId>.text}}' or '{{steps.<idxOrId>.json.path}}' references. "
+            "Every step enforces full auth, write-freeze guard, secret redaction, and audit logging."
+        ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+        "inputSchema": {
+            "type": "object",
+            "required": ["steps"],
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 12,
+                    "description": "Ordered tool calls to execute sequentially.",
+                    "items": {
+                        "type": "object",
+                        "required": ["tool"],
+                        "properties": {
+                            "id": {"type": "string", "description": "Optional alias (e.g. 'search') for '{{steps.search.json...}}'."},
+                            "tool": {"type": "string", "description": "Registered Hub tool name (recursive 'run_pipeline' is forbidden)."},
+                            "arguments": {"type": "object", "default": {}, "description": "Tool arguments; supports '{{steps.<idxOrId>.text}}' or '{{steps.<idxOrId>.json.field}}'."},
+                            "continue_on_error": {"type": "boolean", "default": False},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "stop_on_error": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Abort remaining steps on first failure unless the step sets continue_on_error=true.",
+                },
+                "return_all_steps": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If false (default), return compact status summaries for intermediate steps and full output only for the final step.",
+                },
+                "max_output_chars": {
+                    "type": "integer",
+                    "default": 24000,
+                    "minimum": 1000,
+                    "maximum": 48000,
+                    "description": "Hard character cap for the combined pipeline response.",
                 },
             },
             "additionalProperties": False,
@@ -1476,7 +1736,7 @@ async def api_status(
 
     nodes = registry.list_nodes()
     online_nodes = [n["node_id"] for n in nodes if n["status"] == "online"]
-    metrics, logs, tls_cert = await asyncio.gather(
+    metrics, logs, tls_cert, frozen = await asyncio.gather(
         asyncio.to_thread(store.get_status_metrics),
         asyncio.to_thread(
             store.query_audit_logs,
@@ -1486,6 +1746,7 @@ async def api_status(
             only_errors=only_errors,
         ),
         asyncio.to_thread(inspect_tls_cert),
+        asyncio.to_thread(store.is_readonly_freeze),
     )
     rss_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     rss_mb = round(rss_raw / (1024 * 1024) if os.uname().sysname == "Darwin" else rss_raw / 1024, 1)
@@ -1503,6 +1764,7 @@ async def api_status(
                 "total_audit_rows": metrics["total_audit_rows"],
                 "rss_mb": rss_mb,
                 "tls_cert": tls_cert,
+                "readonly_freeze": frozen,
             },
             "stats_24h": metrics["stats_24h"],
             "nodes": nodes,
@@ -1518,6 +1780,25 @@ async def api_doctor(request: Request, node_id: str | None = None) -> JSONRespon
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     report = await run_cluster_doctor(node_id=node_id, check_ssh=True, check_network=True, force=True)
     return JSONResponse(report, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/freeze")
+async def api_freeze(request: Request) -> JSONResponse:
+    if not _verify_session_cookie(request.cookies.get(STATUS_COOKIE_NAME)):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    enabled: bool | None = None
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and "enabled" in body:
+            enabled = bool(body["enabled"])
+    except Exception:
+        pass
+    if enabled is None:
+        current = await asyncio.to_thread(store.is_readonly_freeze)
+        enabled = not current
+    await asyncio.to_thread(store.set_readonly_freeze, enabled)
+    logger.warning("Global readonly_freeze set to %s via /api/freeze", enabled)
+    return JSONResponse({"readonly_freeze": enabled}, headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------------------
@@ -1734,6 +2015,368 @@ def _jsonrpc_err(req_id: Any, code: int, message: str) -> JSONResponse:
     return JSONResponse({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
 
 
+_PIPELINE_REF_RE = re.compile(
+    r"\{\{\s*steps\.([a-zA-Z0-9_-]+)(?:\.(text|json(?:\.([a-zA-Z0-9_.-]+))?))?\s*\}\}"
+)
+_PIPELINE_FULL_REF_RE = re.compile(
+    r"^\{\{\s*steps\.([a-zA-Z0-9_-]+)(?:\.(text|json(?:\.([a-zA-Z0-9_.-]+))?))?\s*\}\}$"
+)
+_UNRESOLVED_STEPS_RE = re.compile(r"\{\{\s*steps\.[^}]*\}\}")
+
+
+def _lookup_pipeline_ref(
+    step_key: str,
+    mode: str | None,
+    json_path: str | None,
+    results_by_key: dict[str, dict[str, Any]],
+) -> Any:
+    if step_key not in results_by_key:
+        raise ValueError(f"Unresolved pipeline step reference: 'steps.{step_key}'")
+    rec = results_by_key[step_key]
+    if mode is None or mode == "text":
+        return rec["text"]
+    # mode starts with 'json'
+    parsed = rec.get("json")
+    if parsed is None and not rec.get("json_parsed"):
+        try:
+            parsed = json.loads(rec["text"])
+            rec["json"] = parsed
+            rec["json_parsed"] = True
+        except Exception as exc:
+            raise ValueError(f"Step '{step_key}' output is not valid JSON: {exc}") from exc
+    if not json_path:
+        return parsed
+    cur: Any = parsed
+    for seg in json_path.split("."):
+        if seg.startswith("__") and seg.endswith("__"):
+            raise ValueError(f"Disallowed dunder attribute in pipeline path: '{seg}'")
+        if isinstance(cur, dict):
+            if seg not in cur:
+                raise ValueError(f"Key '{seg}' not found in steps.{step_key}.json.{json_path}")
+            cur = cur[seg]
+        elif isinstance(cur, list):
+            if not seg.isdigit():
+                raise ValueError(f"List index '{seg}' must be an integer in steps.{step_key}.json.{json_path}")
+            idx = int(seg)
+            if idx < 0 or idx >= len(cur):
+                raise ValueError(f"List index {idx} out of range in steps.{step_key}.json.{json_path}")
+            cur = cur[idx]
+        else:
+            raise ValueError(f"Cannot traverse '{seg}' on non-container value in steps.{step_key}.json.{json_path}")
+    return cur
+
+
+def _resolve_pipeline_value(val: Any, results_by_key: dict[str, dict[str, Any]]) -> Any:
+    if isinstance(val, dict):
+        return {k: _resolve_pipeline_value(v, results_by_key) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_resolve_pipeline_value(v, results_by_key) for v in val]
+    if not isinstance(val, str):
+        return val
+
+    # Exact single placeholder preserves native JSON type (int/bool/list/dict/str)
+    full_m = _PIPELINE_FULL_REF_RE.match(val)
+    if full_m:
+        return _lookup_pipeline_ref(full_m.group(1), full_m.group(2), full_m.group(3), results_by_key)
+
+    def _sub(match: re.Match[str]) -> str:
+        resolved = _lookup_pipeline_ref(match.group(1), match.group(2), match.group(3), results_by_key)
+        if isinstance(resolved, (dict, list)):
+            return json.dumps(resolved, ensure_ascii=False)
+        return str(resolved)
+
+    out = _PIPELINE_REF_RE.sub(_sub, val)
+    if _UNRESOLVED_STEPS_RE.search(out):
+        raise ValueError(f"Invalid or unresolved pipeline template expression in: {val!r}")
+    return out
+
+
+async def _run_list_nodes(args: dict[str, Any], deadline_mono: float | None = None) -> tuple[bool, str]:
+    detail = str(args.get("detail", "basic") or "basic").strip().lower()
+    filter_node = str(args.get("node_id") or "").strip()
+    include_git = bool(args.get("include_git", True))
+    include_ports = bool(args.get("include_ports", False))
+
+    nodes = registry.list_nodes()
+    if filter_node:
+        nodes = [n for n in nodes if n["node_id"] == filter_node]
+
+    if detail == "pulse":
+        async def _attach_pulse(node: dict[str, Any]) -> None:
+            nid = node["node_id"]
+            if node.get("status") != "online":
+                node["pulse"] = None
+                node["pulse_warning"] = "Node is offline"
+                return
+            ver = _parse_semver(str(node.get("agent_version") or ""))
+            if ver is not None and ver < (2, 4, 0):
+                node["pulse"] = None
+                node["pulse_warning"] = (
+                    f"Agent v{node.get('agent_version')} (< 2.4.0); upgrade required for node_pulse"
+                )
+                return
+            timeout = 3.0
+            if deadline_mono is not None:
+                timeout = max(0.5, min(timeout, deadline_mono - time.monotonic()))
+            res = await registry.call_node(
+                nid,
+                "node_pulse",
+                {"include_git": include_git, "include_ports": include_ports},
+                timeout=timeout,
+            )
+            if res.get("ok"):
+                node["pulse"] = res.get("output")
+            else:
+                node["pulse"] = None
+                node["pulse_warning"] = str(res.get("error") or "node_pulse failed")
+
+        if nodes:
+            await asyncio.gather(*(_attach_pulse(n) for n in nodes))
+
+    return True, json.dumps(nodes, ensure_ascii=False, indent=2)
+
+
+async def _execute_tool_call(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    deadline_mono: float | None = None,
+    in_pipeline: bool = False,
+) -> tuple[bool, str, bool]:
+    """Unified tool dispatcher returning (ok, text, is_unknown_tool)."""
+    if tool_name == "run_pipeline":
+        if in_pipeline:
+            return False, "RECURSIVE_PIPELINE_FORBIDDEN: Nested run_pipeline calls are not allowed.", False
+        ok, text = await _run_pipeline(args)
+        return ok, text, False
+
+    # Write kill-switch enforcement
+    if _is_write_tool_call(tool_name, args):
+        frozen = await asyncio.to_thread(store.is_readonly_freeze)
+        if frozen:
+            msg = (
+                f"READONLY_FREEZE_ACTIVE: Tool '{tool_name}' is blocked because global readonly_freeze "
+                "is enabled. Disable it on /status to resume write/execution operations."
+            )
+            _schedule_audit_log(str(args.get("node_id") or "hub"), tool_name, args, False, 0, msg)
+            return False, msg, False
+
+    if tool_name == "list_nodes":
+        ok, text = await _run_list_nodes(args, deadline_mono=deadline_mono)
+        return ok, text, False
+
+    if tool_name == "cluster_doctor":
+        t0 = time.monotonic()
+        report = await run_cluster_doctor(
+            node_id=(str(args.get("node_id") or "").strip() or None),
+            check_ssh=bool(args.get("check_ssh", True)),
+            check_network=bool(args.get("check_network", True)),
+            force=bool(args.get("force", False)),
+        )
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        text = json.dumps(report, ensure_ascii=False, indent=2)
+        _schedule_audit_log(
+            str(args.get("node_id") or "cluster"),
+            "cluster_doctor",
+            args,
+            report["overall"] != "error",
+            duration_ms,
+            text,
+        )
+        return True, text, False
+
+    if tool_name == "get_audit_logs":
+        logs = await asyncio.to_thread(
+            store.query_audit_logs,
+            limit=int(args.get("limit", 20)),
+            node_id=args.get("node_id"),
+            tool_name=args.get("tool_name"),
+            only_errors=bool(args.get("only_errors", False)),
+        )
+        return True, json.dumps(logs, ensure_ascii=False, indent=2), False
+
+    if tool_name in AUDITED_TOOLS:
+        node_id = str(args.get("node_id", "")).strip()
+        if not node_id:
+            return False, "Missing required parameter: node_id", False
+
+        # Fail fast if v1.5-only params target an older Agent (< 2.4.0)
+        v15_params = _requires_v24_agent(tool_name, args)
+        if v15_params:
+            sess = registry.sessions.get(node_id)
+            if sess is not None and sess.agent_version:
+                ver = _parse_semver(sess.agent_version)
+                if ver is not None and ver < (2, 4, 0):
+                    msg = (
+                        f"AGENT_UPGRADE_REQUIRED: Node '{node_id}' runs Agent v{sess.agent_version} (< 2.4.0), "
+                        f"which does not support {tool_name} parameters {v15_params}. Upgrade agent/mac_agent.py to >= 2.4.0."
+                    )
+                    _schedule_audit_log(node_id, tool_name, args, False, 0, msg)
+                    return False, msg, False
+
+        t0 = time.monotonic()
+        if tool_name == "task_manage" and str(args.get("action", "")).lower() == "wait":
+            rpc_timeout = max(RPC_DEFAULT_TIMEOUT, float(args.get("wait_sec", 25)) + 15.0)
+        elif tool_name == "fs_patch" and args.get("verify_cmd"):
+            rpc_timeout = max(RPC_DEFAULT_TIMEOUT, float(args.get("verify_timeout", 30)) + 20.0)
+        elif tool_name == "iterm_send" and int(args.get("wait_sec", 0) or 0) > 0:
+            rpc_timeout = max(RPC_DEFAULT_TIMEOUT, float(args.get("wait_sec", 0)) + 15.0)
+        else:
+            rpc_timeout = float(args.get("timeout", RPC_DEFAULT_TIMEOUT)) + 10.0
+
+        rpc_timeout = min(rpc_timeout, 130.0)
+        if deadline_mono is not None:
+            rem = deadline_mono - time.monotonic()
+            if rem <= 0.2:
+                return False, f"Pipeline total timeout budget ({PIPELINE_MAX_TOTAL_TIMEOUT:.0f}s) exceeded before '{tool_name}'", False
+            rpc_timeout = min(rpc_timeout, rem)
+
+        res = await registry.call_node(node_id, tool_name, args, timeout=rpc_timeout)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        ok = bool(res.get("ok", False))
+        text = res.get("output") if ok else res.get("error", "Unknown agent error")
+        if not isinstance(text, str):
+            text = json.dumps(text, ensure_ascii=False, indent=2)
+        text = redact_secrets(text)
+        _schedule_audit_log(node_id, tool_name, args, ok, duration_ms, text)
+        return ok, text, False
+
+    return False, f"Unknown tool: {tool_name}", True
+
+
+async def _run_pipeline(args: dict[str, Any]) -> tuple[bool, str]:
+    steps = args.get("steps")
+    if not isinstance(steps, list) or not (1 <= len(steps) <= 12):
+        return False, "run_pipeline requires 'steps' as a list of 1 to 12 step objects."
+
+    stop_on_error = bool(args.get("stop_on_error", True))
+    return_all_steps = bool(args.get("return_all_steps", False))
+    max_output_chars = max(1000, min(int(args.get("max_output_chars", 24000) or 24000), 48000))
+
+    t_start = time.monotonic()
+    deadline = t_start + PIPELINE_MAX_TOTAL_TIMEOUT
+    results_by_key: dict[str, dict[str, Any]] = {}
+    step_reports: list[dict[str, Any]] = []
+    overall_ok = True
+    aborted_at: int | None = None
+
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict) or not step.get("tool"):
+            overall_ok = False
+            aborted_at = idx
+            step_reports.append({"index": idx, "ok": False, "error": "Step must be an object with 'tool'"})
+            break
+
+        step_tool = str(step["tool"]).strip()
+        step_id = str(step.get("id") or "").strip()
+        raw_step_args = step.get("arguments") or {}
+        continue_on_error = bool(step.get("continue_on_error", False))
+
+        if step_tool == "run_pipeline":
+            overall_ok = False
+            aborted_at = idx
+            step_reports.append(
+                {
+                    "index": idx,
+                    "id": step_id or None,
+                    "tool": step_tool,
+                    "ok": False,
+                    "error": "RECURSIVE_PIPELINE_FORBIDDEN: Nested run_pipeline calls are not allowed.",
+                }
+            )
+            break
+
+        if not isinstance(raw_step_args, dict):
+            overall_ok = False
+            aborted_at = idx
+            step_reports.append({"index": idx, "id": step_id or None, "tool": step_tool, "ok": False, "error": "Step 'arguments' must be an object"})
+            break
+
+        if time.monotonic() >= deadline:
+            overall_ok = False
+            aborted_at = idx
+            step_reports.append(
+                {
+                    "index": idx,
+                    "id": step_id or None,
+                    "tool": step_tool,
+                    "ok": False,
+                    "error": f"Pipeline total timeout budget ({PIPELINE_MAX_TOTAL_TIMEOUT:.0f}s) exceeded.",
+                }
+            )
+            break
+
+        try:
+            resolved_args = _resolve_pipeline_value(raw_step_args, results_by_key)
+        except Exception as exc:
+            overall_ok = False
+            aborted_at = idx
+            step_reports.append(
+                {"index": idx, "id": step_id or None, "tool": step_tool, "ok": False, "error": f"Template error: {exc}"}
+            )
+            break
+
+        st0 = time.monotonic()
+        ok, text, unknown = await _execute_tool_call(
+            step_tool,
+            resolved_args,
+            deadline_mono=deadline,
+            in_pipeline=True,
+        )
+        step_ms = int((time.monotonic() - st0) * 1000)
+        if unknown:
+            ok = False
+
+        rec = {"text": text, "ok": ok, "json_parsed": False, "json": None}
+        results_by_key[str(idx)] = rec
+        if step_id:
+            results_by_key[step_id] = rec
+
+        step_reports.append(
+            {
+                "index": idx,
+                "id": step_id or None,
+                "tool": step_tool,
+                "node_id": resolved_args.get("node_id") if isinstance(resolved_args, dict) else None,
+                "ok": ok,
+                "duration_ms": step_ms,
+                "output": text,
+            }
+        )
+
+        if not ok:
+            overall_ok = False
+            if stop_on_error and not continue_on_error:
+                aborted_at = idx
+                break
+
+    total_ms = int((time.monotonic() - t_start) * 1000)
+    last_idx = len(step_reports) - 1
+    rendered_steps: list[dict[str, Any]] = []
+    for i, sr in enumerate(step_reports):
+        entry = {k: v for k, v in sr.items() if k != "output"}
+        if "output" in sr:
+            if return_all_steps or i == last_idx or not sr["ok"]:
+                entry["output"] = sr["output"]
+            else:
+                entry["output_preview"] = _preview(sr["output"], 240)
+        rendered_steps.append(entry)
+
+    payload = {
+        "ok": overall_ok,
+        "executed_steps": len(step_reports),
+        "total_steps": len(steps),
+        "aborted_at": aborted_at,
+        "duration_ms": total_ms,
+        "steps": rendered_steps,
+    }
+    text_out = redact_secrets(json.dumps(payload, ensure_ascii=False, indent=2))
+    if len(text_out) > max_output_chars:
+        text_out = text_out[:max_output_chars] + f"\n...[truncated to {max_output_chars} chars]"
+    _schedule_audit_log("pipeline", "run_pipeline", {"steps": len(steps)}, overall_ok, total_ms, text_out)
+    return overall_ok, text_out
+
+
 @app.post("/mcp")
 async def mcp_post(request: Request) -> Response:
     auth = request.headers.get("authorization", "")
@@ -1768,15 +2411,14 @@ async def mcp_post(request: Request) -> Response:
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "gcp-mcp-remote-hub", "version": HUB_VERSION},
                 "instructions": (
-                    "Personal multi-device terminal hub. Routing rules: "
-                    "1) Call list_nodes first if unsure which node_id/ssh_target is online, or cluster_doctor "
-                    "for full-link diagnostics (version drift, proxy/direct RTT, TLS cert, SSH key checks). "
-                    "2) Always prefer exec_cli (with ssh_target for remote Linux hosts, shell='bash' for bash scripts) "
-                    "and fs_write/fs_patch for automation and coding. "
-                    "3) For long-running or interactive commands, use exec_cli(background=true) or promote_on_timeout=true, "
-                    "then use task_manage(action='wait', offset=<next_offset>) for lossless incremental progress, "
-                    "and action='read' with grep or start_line/end_line to inspect earlier context. "
-                    "4) Reserve iterm_send/iterm_read solely for persistent TUI or human-handoff tmux/iTerm2 sessions."
+                    "Personal multi-device remote OS layer for Gemini Web. Routing rules: "
+                    "1) Call list_nodes(detail='pulse') for a 1-hop ambient snapshot (tasks, tmux, git, ports), "
+                    "or cluster_doctor for 7-layer full-link diagnostics. "
+                    "2) Use fs_read(paths=[...]) or mode='outline' to inspect codebases with minimal round-trips; "
+                    "use fs_patch(edits=[...], verify_cmd='...') for atomic multi-file edits with automatic rollback on failure. "
+                    "3) Use run_pipeline to chain 2-12 cross-tool or cross-node steps in a single round-trip. "
+                    "4) For long-running commands use exec_cli(background=true / promote_on_timeout=true) + task_manage(action='wait', offset=...). "
+                    "5) Use iterm_send(paste_mode='auto', wait_sec=N) for persistent TUI/human-handoff sessions."
                 ),
             },
         )
@@ -1793,85 +2435,15 @@ async def mcp_post(request: Request) -> Response:
         return _jsonrpc_ok(req_id, {"tools": MCP_TOOLS})
 
     if method == "tools/call":
-        tool_name = params.get("name")
+        tool_name = str(params.get("name") or "")
         args = params.get("arguments") or {}
-
-        if tool_name == "list_nodes":
-            nodes = registry.list_nodes()
-            return _jsonrpc_ok(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": json.dumps(nodes, ensure_ascii=False, indent=2)}],
-                    "isError": False,
-                },
-            )
-
-        if tool_name == "cluster_doctor":
-            t0 = time.monotonic()
-            report = await run_cluster_doctor(
-                node_id=(str(args.get("node_id") or "").strip() or None),
-                check_ssh=bool(args.get("check_ssh", True)),
-                check_network=bool(args.get("check_network", True)),
-                force=bool(args.get("force", False)),
-            )
-            duration_ms = int((time.monotonic() - t0) * 1000)
-            text = json.dumps(report, ensure_ascii=False, indent=2)
-            _schedule_audit_log(
-                str(args.get("node_id") or "cluster"),
-                "cluster_doctor",
-                args,
-                report["overall"] != "error",
-                duration_ms,
-                text,
-            )
-            return _jsonrpc_ok(
-                req_id,
-                {"content": [{"type": "text", "text": text}], "isError": False},
-            )
-
-        if tool_name == "get_audit_logs":
-            logs = await asyncio.to_thread(
-                store.query_audit_logs,
-                limit=int(args.get("limit", 20)),
-                node_id=args.get("node_id"),
-                tool_name=args.get("tool_name"),
-                only_errors=bool(args.get("only_errors", False)),
-            )
-            return _jsonrpc_ok(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": json.dumps(logs, ensure_ascii=False, indent=2)}],
-                    "isError": False,
-                },
-            )
-
-        if tool_name in AUDITED_TOOLS:
-            node_id = str(args.get("node_id", "")).strip()
-            if not node_id:
-                return _jsonrpc_ok(
-                    req_id,
-                    {"content": [{"type": "text", "text": "Missing required parameter: node_id"}], "isError": True},
-                )
-            t0 = time.monotonic()
-            if tool_name == "task_manage" and str(args.get("action", "")).lower() == "wait":
-                rpc_timeout = max(RPC_DEFAULT_TIMEOUT, float(args.get("wait_sec", 25)) + 15.0)
-            else:
-                rpc_timeout = float(args.get("timeout", RPC_DEFAULT_TIMEOUT)) + 10.0
-            res = await registry.call_node(node_id, tool_name, args, timeout=min(rpc_timeout, 130.0))
-            duration_ms = int((time.monotonic() - t0) * 1000)
-            ok = bool(res.get("ok", False))
-            text = res.get("output") if ok else res.get("error", "Unknown agent error")
-            if not isinstance(text, str):
-                text = json.dumps(text, ensure_ascii=False, indent=2)
-
-            _schedule_audit_log(node_id, tool_name, args, ok, duration_ms, text)
-
-            return _jsonrpc_ok(
-                req_id,
-                {"content": [{"type": "text", "text": text}], "isError": not ok},
-            )
-
-        return _jsonrpc_err(req_id, -32601, f"Unknown tool: {tool_name}")
+        ok, text, unknown = await _execute_tool_call(tool_name, args)
+        if unknown:
+            return _jsonrpc_err(req_id, -32601, text)
+        return _jsonrpc_ok(
+            req_id,
+            {"content": [{"type": "text", "text": text}], "isError": not ok},
+        )
 
     return _jsonrpc_err(req_id, -32601, f"Unsupported method: {method}")
 

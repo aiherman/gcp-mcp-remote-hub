@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 """
-Local Agent (Execution Plane) v2.3.0 — Streaming Tasks + 7-Layer NodeDoctor Edition
+Local Agent (Execution Plane) v2.4.0 — Gemini OS Layer Edition
 - Outbound WSS via aiohttp (supports sing-box HTTP proxy or direct roaming)
 - End-to-end /healthz proxy recovery probe with anti-flap hysteresis + FallbackDNSResolver
 - Disk-backed append-only TaskManager (chunked UTF-8 reads, drain-before-exit, pgid kill,
   byte-cursor offset/Head+Tail folding, start_line/end_line/grep, event-driven wait,
   5-state liveness diagnostics, and interactive partial-line prompt detection)
 - 7-layer NodeDoctor (--doctor CLI, post-connect & SIGHUP telemetry, cluster_doctor RPC)
-- Non-interactive env injection, explicit bash/zsh selection, exec_cli promote_on_timeout
-- Hardened Tmux / iTerm2 / Apple Terminal controllers
-- Streaming fs_read, race-free permission-preserving fs_patch, dynamic fs_search exclusions
+- 1-hop node_pulse ambient snapshot (tasks, tmux sessions, git repos with 5s TTL, ports)
+- Batch fs_read (fair byte budget, binary/10MB guard, zero-dep AST/regex outline)
+- 2PC multi-file fs_patch (BOM/EOL/mode preserving, fuzzy_match, checkpoint, verify_cmd auto-rollback)
+- Hardened Tmux / iTerm2 / Apple Terminal controllers (Bracketed Paste + 1-hop wait_sec/until_regex + ANSI strip)
 - SIGHUP live config hot-reload with immediate hello_update sync to Hub
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import codecs
 import collections
+import contextlib
 import datetime
 import difflib
 import email.utils
@@ -39,6 +42,7 @@ import ssl
 import stat
 import struct
 import sys
+import tempfile
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -54,7 +58,7 @@ try:
 except ImportError:
     iterm2 = None
 
-AGENT_VERSION = "2.3.0"
+AGENT_VERSION = "2.4.0"
 
 
 def _setup_logging() -> logging.Logger:
@@ -1146,6 +1150,194 @@ class TaskManager:
 
 
 # ---------------------------------------------------------------------------
+# v2.4 Text / Code Helpers: ANSI Strip, Outline Extractor, Fuzzy Indentation Patch
+# ---------------------------------------------------------------------------
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_OTHER_RE = re.compile(r"\x1b[@-Z\\-_]")
+
+
+def _strip_ansi(text: str) -> str:
+    text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    text = _ANSI_OTHER_RE.sub("", text)
+    return text.replace("\x07", "")
+
+
+def _clean_screen(out: str, lines: int, strip_ansi: bool = True, trim: bool = True) -> str:
+    if strip_ansi:
+        out = _strip_ansi(out)
+    want = max(1, min(int(lines), 300))
+    rendered = [line.rstrip() for line in out.splitlines()]
+    if trim:
+        while rendered and rendered[-1] == "":
+            rendered.pop()
+    return "\n".join(rendered[-want:]) if rendered else ""
+
+
+_OUTLINE_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
+    "js": [
+        ("class", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)")),
+        ("interface", re.compile(r"^\s*(?:export\s+)?(?:interface|type)\s+([A-Za-z_$][\w$]*)")),
+        ("fn", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)")),
+        ("const_fn", re.compile(r"^\s*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>")),
+    ],
+    "go": [
+        ("type", re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b")),
+        ("func", re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\([^)]*\)")),
+    ],
+    "rust": [
+        ("type", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|impl)\s+([A-Za-z_]\w*[^{]*)")),
+        ("fn", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*\s*(?:<[^>]*>)?\s*\([^)]*\))")),
+    ],
+    "shell": [
+        ("fn", re.compile(r"^\s*(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{?")),
+    ],
+    "md": [
+        ("heading", re.compile(r"^(#{1,4})\s+(.+?)\s*$")),
+    ],
+    "py_fallback": [
+        ("class", re.compile(r"^(\s*)class\s+([A-Za-z_]\w*[^:]*)")),
+        ("def", re.compile(r"^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*\s*\([^)]*\))")),
+    ],
+}
+
+
+def _extract_outline(path: Path, text: str) -> str:
+    ext = path.suffix.lower()
+    lines = text.splitlines()
+    entries: list[str] = []
+
+    if ext == ".py":
+        try:
+            tree = ast.parse(text)
+
+            def _fmt_args(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+                args = fn_node.args
+                parts: list[str] = [a.arg for a in args.posonlyargs]
+                if args.posonlyargs:
+                    parts.append("/")
+                parts.extend(a.arg for a in args.args)
+                if args.vararg:
+                    parts.append(f"*{args.vararg.arg}")
+                elif args.kwonlyargs:
+                    parts.append("*")
+                parts.extend(a.arg for a in args.kwonlyargs)
+                if args.kwarg:
+                    parts.append(f"**{args.kwarg.arg}")
+                return ", ".join(parts)
+
+            def _walk(body: list[ast.stmt], indent: int = 0) -> None:
+                pad = "  " * indent
+                for node in body:
+                    if isinstance(node, ast.ClassDef):
+                        end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+                        entries.append(f"L{node.lineno}-L{end_ln} {pad}class {node.name}")
+                        _walk(node.body, indent + 1)
+                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+                        prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                        sig = _fmt_args(node)
+                        entries.append(f"L{node.lineno}-L{end_ln} {pad}{prefix} {node.name}({sig})")
+
+            _walk(tree.body)
+            return "\n".join(entries) if entries else "(no top-level classes or functions)"
+        except SyntaxError:
+            pats = _OUTLINE_PATTERNS["py_fallback"]
+            for idx, line in enumerate(lines, 1):
+                for kind, rx in pats:
+                    if rx.match(line):
+                        entries.append(f"L{idx} {line.rstrip()}")
+                        break
+            return "\n".join(entries) if entries else "(syntax error; no outline symbols matched)"
+
+    if ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
+        pats = _OUTLINE_PATTERNS["js"]
+    elif ext == ".go":
+        pats = _OUTLINE_PATTERNS["go"]
+    elif ext == ".rs":
+        pats = _OUTLINE_PATTERNS["rust"]
+    elif ext in (".sh", ".bash", ".zsh"):
+        pats = _OUTLINE_PATTERNS["shell"]
+    elif ext in (".md", ".markdown"):
+        pats = _OUTLINE_PATTERNS["md"]
+    else:
+        pats = _OUTLINE_PATTERNS["js"] + _OUTLINE_PATTERNS["go"]
+
+    for idx, line in enumerate(lines, 1):
+        for _, rx in pats:
+            if rx.match(line):
+                entries.append(f"L{idx} {line.rstrip()}")
+                break
+    return "\n".join(entries) if entries else f"(no outline symbols detected across {len(lines)} lines)"
+
+
+def _fuzzy_replace(original: str, old_text: str, new_text: str, replace_all: bool = False) -> tuple[str | None, int]:
+    """Indentation- and trailing-whitespace-tolerant line-block replacement.
+    Requires unique match unless replace_all=True. Preserves original leading indent delta."""
+    orig_lines = original.splitlines(keepends=True)
+    old_lines = old_text.splitlines()
+    if not old_lines or not orig_lines:
+        return None, 0
+    old_norm = [ln.strip() for ln in old_lines]
+    n = len(old_norm)
+    matches: list[int] = []
+    for i in range(0, len(orig_lines) - n + 1):
+        if all(orig_lines[i + j].strip() == old_norm[j] for j in range(n)):
+            matches.append(i)
+    if not matches:
+        return None, 0
+    if len(matches) > 1 and not replace_all:
+        return None, len(matches)
+
+    def _leading_ws(s: str) -> str:
+        return s[: len(s) - len(s.lstrip(" \t"))]
+
+    def _build_replacement(start_idx: int) -> list[str]:
+        # Compute indent delta from first non-empty matched line
+        base_orig_ws = ""
+        base_old_ws = ""
+        for j in range(n):
+            if old_lines[j].strip():
+                base_orig_ws = _leading_ws(orig_lines[start_idx + j])
+                base_old_ws = _leading_ws(old_lines[j])
+                break
+        # Preserve trailing newline style of the last matched line
+        last_line = orig_lines[start_idx + n - 1]
+        had_nl = last_line.endswith("\n")
+        new_lines = new_text.splitlines()
+        reindented: list[str] = []
+        for idx, nl in enumerate(new_lines):
+            if not nl.strip():
+                adj = ""
+            else:
+                nl_ws = _leading_ws(nl)
+                if base_old_ws and nl_ws.startswith(base_old_ws):
+                    adj = base_orig_ws + nl[len(base_old_ws) :]
+                elif not base_old_ws and base_orig_ws:
+                    adj = base_orig_ws + nl
+                else:
+                    adj = nl
+            suffix = "\n" if (idx < len(new_lines) - 1 or had_nl or new_text.endswith("\n")) else ""
+            reindented.append(adj + suffix)
+        if not new_lines and new_text == "":
+            return []
+        return reindented
+
+    # Apply replacements from back to front so indices stay valid
+    result_lines = list(orig_lines)
+    applied = 0
+    last_end = len(orig_lines) + 1
+    for idx in reversed(matches):
+        if idx + n > last_end:
+            continue
+        result_lines[idx : idx + n] = _build_replacement(idx)
+        last_end = idx
+        applied += 1
+    return "".join(result_lines), applied
+
+
+# ---------------------------------------------------------------------------
 # Hardened Terminal Backends: Tmux, iTerm2, Apple Terminal
 # ---------------------------------------------------------------------------
 class TmuxController:
@@ -1187,12 +1379,16 @@ class TmuxController:
         session_name: str | None = None,
         press_enter: bool = True,
         control_char: str | None = None,
+        paste_mode: str = "auto",
     ) -> str:
         if not self.available:
             raise RuntimeError("tmux is not installed (install via: brew install tmux)")
         _validate_send_args(command, control_char)
         sname = _sanitize_session_name(session_name)
-        exact_target = f"={sname}"
+        exact_target = f"={sname}:"
+        pmode = (paste_mode or "auto").strip().lower()
+        if pmode not in ("auto", "bracketed", "raw"):
+            raise ValueError(f"Invalid paste_mode '{paste_mode}'; expected 'auto', 'bracketed', or 'raw'")
 
         async with self._lock_for(sname):
             await self._ensure_session(sname)
@@ -1205,13 +1401,18 @@ class TmuxController:
                     raise RuntimeError(err.strip())
                 return f"[tmux] Sent Ctrl+{ch.upper()} to session '{sname}' (attach: tmux attach -t {sname})."
 
-            if "\n" in command or len(command.encode("utf-8")) > 256:
-                buf_name = f"mcp_{secrets.token_hex(6)}"
+            use_bracketed = (
+                pmode == "bracketed"
+                or (pmode == "auto" and ("\n" in command or len(command) > 200))
+            )
+            if use_bracketed:
+                buf_name = f"mcp_paste_{secrets.token_hex(6)}"
                 rc, _, err = await self._run("load-buffer", "-b", buf_name, "-", stdin_bytes=command.encode("utf-8"))
                 if rc != 0:
                     raise RuntimeError(f"tmux load-buffer failed: {err.strip()}")
-                rc2, _, err2 = await self._run("paste-buffer", "-d", "-p", "-b", buf_name, "-t", exact_target)
+                rc2, _, err2 = await self._run("paste-buffer", "-p", "-d", "-b", buf_name, "-t", exact_target)
                 if rc2 != 0:
+                    await self._run("delete-buffer", "-b", buf_name)
                     raise RuntimeError(f"tmux paste-buffer failed: {err2.strip()}")
             else:
                 rc, _, err = await self._run("send-keys", "-t", exact_target, "-l", "--", command)
@@ -1219,26 +1420,32 @@ class TmuxController:
                     raise RuntimeError(err.strip())
 
             if press_enter:
+                if use_bracketed:
+                    await asyncio.sleep(0.04)
                 rc, _, err = await self._run("send-keys", "-t", exact_target, "Enter")
                 if rc != 0:
                     raise RuntimeError(err.strip())
-            return f"[tmux] Sent command to session '{sname}' (attach: tmux attach -t {sname})."
+            mode_note = "bracketed" if use_bracketed else "raw"
+            return f"[tmux] Sent command ({mode_note}) to session '{sname}' (attach: tmux attach -t {sname})."
 
-    async def read(self, session_name: str | None = None, lines: int = 60) -> str:
+    async def read(
+        self,
+        session_name: str | None = None,
+        lines: int = 60,
+        strip_ansi: bool = True,
+        trim: bool = True,
+    ) -> str:
         if not self.available:
             raise RuntimeError("tmux is not installed (install via: brew install tmux)")
         sname = _sanitize_session_name(session_name)
-        exact_target = f"={sname}"
-        async with self._lock_for(sname):
-            await self._ensure_session(sname)
-            want = max(1, min(lines, 300))
-            rc, out, err = await self._run("capture-pane", "-p", "-J", "-t", exact_target, "-S", f"-{want}")
-            if rc != 0:
-                raise RuntimeError(err.strip())
-            rendered = [line.rstrip() for line in out.splitlines()]
-            while rendered and rendered[-1] == "":
-                rendered.pop()
-            return "\n".join(rendered[-want:]) if rendered else "(empty tmux pane)"
+        exact_target = f"={sname}:"
+        await self._ensure_session(sname)
+        want = max(1, min(lines, 300))
+        rc, out, err = await self._run("capture-pane", "-p", "-J", "-t", exact_target, "-S", f"-{want}")
+        if rc != 0:
+            raise RuntimeError(err.strip())
+        cleaned = _clean_screen(out, want, strip_ansi=strip_ansi, trim=trim)
+        return cleaned if cleaned else "(empty tmux pane)"
 
 
 class ITermController:
@@ -1295,9 +1502,13 @@ class ITermController:
         session_name: str | None = None,
         press_enter: bool = True,
         control_char: str | None = None,
+        paste_mode: str = "auto",
     ) -> str:
         _validate_send_args(command, control_char)
         sname = _sanitize_session_name(session_name)
+        pmode = (paste_mode or "auto").strip().lower()
+        if pmode not in ("auto", "bracketed", "raw"):
+            raise ValueError(f"Invalid paste_mode '{paste_mode}'; expected 'auto', 'bracketed', or 'raw'")
         async with self._lock_for(sname):
             app = await self._get_app()
             sess = await self._find_or_create_session(app, sname)
@@ -1308,18 +1519,29 @@ class ITermController:
                 await sess.async_send_text(chr(ord(ch) - ord("a") + 1))
                 return f"[iterm2] Sent Ctrl+{ch.upper()} to session '{sname}'."
 
-            if "\n" in command or len(command.encode("utf-8")) > 256:
+            use_bracketed = (
+                pmode == "bracketed"
+                or (pmode == "auto" and ("\n" in command or len(command) > 200))
+            )
+            if use_bracketed:
                 payload = f"\x1b[200~{command}\x1b[201~"
                 for i in range(0, len(payload), 512):
                     await sess.async_send_text(payload[i : i + 512])
                     await asyncio.sleep(0.02)
-                if press_enter:
-                    await sess.async_send_text("\n")
             else:
-                await sess.async_send_text(command + ("\n" if press_enter else ""))
-            return f"[iterm2] Sent command to session '{sname}'."
+                await sess.async_send_text(command)
+            if press_enter:
+                await asyncio.sleep(0.04)
+                await sess.async_send_text("\r")
+            return f"[iterm2] Sent command ({'bracketed' if use_bracketed else 'raw'}) to session '{sname}'."
 
-    async def read(self, session_name: str | None = None, lines: int = 60) -> str:
+    async def read(
+        self,
+        session_name: str | None = None,
+        lines: int = 60,
+        strip_ansi: bool = True,
+        trim: bool = True,
+    ) -> str:
         sname = _sanitize_session_name(session_name)
         async with self._lock_for(sname):
             app = await self._get_app()
@@ -1331,10 +1553,9 @@ class ITermController:
             start = max(first_line, first_line + total_lines - want)
             count = (first_line + total_lines) - start
             contents = await sess.async_get_contents(start, count)
-            rendered = [line.string.rstrip() for line in contents]
-            while rendered and rendered[-1] == "":
-                rendered.pop()
-            return "\n".join(rendered) if rendered else "(empty terminal screen)"
+            raw = "\n".join(line.string for line in contents)
+            cleaned = _clean_screen(raw, want, strip_ansi=strip_ansi, trim=trim)
+            return cleaned if cleaned else "(empty terminal screen)"
 
 
 class AppleTerminalController:
@@ -1364,6 +1585,7 @@ class AppleTerminalController:
         session_name: str | None = None,
         press_enter: bool = True,
         control_char: str | None = None,
+        paste_mode: str = "auto",
     ) -> str:
         _validate_send_args(command, control_char)
         if control_char:
@@ -1383,7 +1605,13 @@ end run
         await self._osascript(script, command)
         return "[terminal] Sent command to macOS Terminal.app front window."
 
-    async def read(self, session_name: str | None = None, lines: int = 60) -> str:
+    async def read(
+        self,
+        session_name: str | None = None,
+        lines: int = 60,
+        strip_ansi: bool = True,
+        trim: bool = True,
+    ) -> str:
         script = """
 tell application "Terminal"
     if (count of windows) is 0 then
@@ -1393,11 +1621,8 @@ tell application "Terminal"
 end tell
 """
         out = await self._osascript(script)
-        want = max(1, min(lines, 300))
-        rendered = [line.rstrip() for line in out.splitlines()]
-        while rendered and rendered[-1] == "":
-            rendered.pop()
-        return "\n".join(rendered[-want:]) if rendered else "(empty Terminal.app window)"
+        cleaned = _clean_screen(out, lines, strip_ansi=strip_ansi, trim=trim)
+        return cleaned if cleaned else "(empty Terminal.app window)"
 
 
 # ---------------------------------------------------------------------------
@@ -1435,6 +1660,7 @@ class MacAgent:
         self._ssh_check_cache_ts: float = 0.0
         self._ssh_check_cache_keys: tuple[str, ...] = ()
         self._last_health_summary: dict[str, Any] = {}
+        self._git_pulse_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._config_sha256: str = ""
         self._apply_reloadable_config(config)
 
@@ -1816,35 +2042,151 @@ class MacAgent:
             if blocked:
                 logger.warning("BLOCKED terminal send: %s", command)
                 return {"ok": False, "error": blocked}
+
+        session_name = params.get("session_name")
+        press_enter = bool(params.get("press_enter", True))
+        paste_mode = str(params.get("paste_mode", "auto") or "auto").strip().lower()
+        wait_sec = max(0, min(int(params.get("wait_sec", 0) or 0), 45))
+        until_regex = params.get("until_regex")
+        tail_lines = max(1, min(int(params.get("tail_lines", 60) or 60), 300))
+        strip_ansi = bool(params.get("strip_ansi", True))
+
+        compiled_rx: re.Pattern[str] | None = None
+        if until_regex:
+            try:
+                compiled_rx = re.compile(str(until_regex))
+            except re.error as exc:
+                return {"ok": False, "error": f"Invalid until_regex: {exc}"}
+
+        baseline_hash = ""
+        if wait_sec > 0:
+            try:
+                base_screen = await self.term.read(
+                    session_name=session_name, lines=tail_lines, strip_ansi=strip_ansi, trim=True
+                )
+                baseline_hash = hashlib.sha256(base_screen.encode("utf-8", errors="replace")).hexdigest()
+            except Exception:
+                baseline_hash = ""
+
         msg = await self.term.send(
             command=command,
-            session_name=params.get("session_name"),
-            press_enter=bool(params.get("press_enter", True)),
+            session_name=session_name,
+            press_enter=press_enter,
             control_char=control_char,
+            paste_mode=paste_mode,
         )
-        logger.info("term_send backend=%s session=%s ctrl=%s cmd=%r", self.term.name, params.get("session_name") or "mcp", control_char, command)
-        return {"ok": True, "output": msg}
+        logger.info(
+            "term_send backend=%s session=%s mode=%s wait=%ds ctrl=%s cmd=%r",
+            self.term.name,
+            session_name or "mcp",
+            paste_mode,
+            wait_sec,
+            control_char,
+            command,
+        )
+        if wait_sec <= 0:
+            return {"ok": True, "output": msg}
+
+        t0 = time.monotonic()
+        deadline = t0 + wait_sec
+        last_hash = baseline_hash
+        last_change_ts = t0
+        changed_from_baseline = False
+        latest_screen = ""
+        reason = "timeout"
+
+        while True:
+            await asyncio.sleep(0.3)
+            latest_screen = await self.term.read(
+                session_name=session_name, lines=tail_lines, strip_ansi=strip_ansi, trim=True
+            )
+            cur_hash = hashlib.sha256(latest_screen.encode("utf-8", errors="replace")).hexdigest()
+            now = time.monotonic()
+            if cur_hash != last_hash:
+                last_hash = cur_hash
+                last_change_ts = now
+                if cur_hash != baseline_hash:
+                    changed_from_baseline = True
+            if compiled_rx is not None and compiled_rx.search(latest_screen):
+                reason = "regex_matched"
+                break
+            if compiled_rx is None and changed_from_baseline and (now - last_change_ts) >= 1.2:
+                reason = "settled"
+                break
+            if now >= deadline:
+                reason = "timeout"
+                break
+
+        elapsed = round(time.monotonic() - t0, 2)
+        combined = f"{msg}\n[wait={reason} | elapsed={elapsed}s]\n{latest_screen}"
+        return {"ok": True, "output": _truncate(redact_secrets(combined), self.max_output_bytes)}
 
     async def handle_iterm_read(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.term is None:
             return {"ok": False, "error": "Interactive terminal control is disabled on this node"}
         lines = int(params.get("lines", 60))
-        out = await self.term.read(session_name=params.get("session_name"), lines=lines)
+        strip_ansi = bool(params.get("strip_ansi", True))
+        trim = bool(params.get("trim", True))
+        out = await self.term.read(
+            session_name=params.get("session_name"),
+            lines=lines,
+            strip_ansi=strip_ansi,
+            trim=trim,
+        )
         return {"ok": True, "output": _truncate(redact_secrets(out), self.max_output_bytes)}
 
-    async def handle_fs_read(self, params: dict[str, Any]) -> dict[str, Any]:
-        path = self._resolve_allowed_path(str(params["path"]))
-        max_bytes = max(1, min(int(params.get("max_bytes", 32768)), 131072))
+    def _read_single_file(
+        self,
+        raw_path: str,
+        *,
+        start_line: int | None,
+        end_line: int | None,
+        mode: str,
+        budget: int,
+        batch_mode: bool,
+    ) -> dict[str, Any]:
+        try:
+            path = self._resolve_allowed_path(raw_path)
+        except Exception as exc:
+            return {"ok": False, "path": raw_path, "error": str(exc)}
         if not path.is_file():
-            return {"ok": False, "error": f"File not found: {path}"}
+            return {"ok": False, "path": str(path), "error": f"File not found: {path}"}
+
         file_size = path.stat().st_size
-        start_line = params.get("start_line")
-        end_line = params.get("end_line")
+        if batch_mode and file_size > 10 * 1024 * 1024 and start_line is None and end_line is None:
+            return {
+                "ok": False,
+                "path": str(path),
+                "skipped": "file_too_large",
+                "error": f"Skipped file >10MB ({file_size} bytes); pass start_line/end_line to inspect ranges.",
+            }
+
+        with path.open("rb") as fh:
+            head_probe = fh.read(8192)
+        if b"\x00" in head_probe:
+            return {
+                "ok": False,
+                "path": str(path),
+                "skipped": "binary_file",
+                "error": f"Skipped binary file (NUL byte detected): {path}",
+            }
+
+        if mode == "outline":
+            read_cap = min(file_size, 1024 * 1024)
+            with path.open("rb") as fh:
+                raw_b = fh.read(read_cap)
+            text = raw_b.decode("utf-8", errors="replace")
+            outline = _extract_outline(path, text)
+            note = f" (parsed first {read_cap} bytes)" if file_size > read_cap else ""
+            header = f"[{path} outline{note}]\n"
+            out = _truncate(redact_secrets(header + outline), budget)
+            return {"ok": True, "path": str(path), "output": out}
+
         if start_line is not None or end_line is not None:
             s = max(1, int(start_line)) if start_line is not None else 1
             e = int(end_line) if end_line is not None else None
             if e is not None and e < s:
-                return {"ok": False, "error": f"end_line ({e}) must be >= start_line ({s})"}
+                return {"ok": False, "path": str(path), "error": f"end_line ({e}) must be >= start_line ({s})"}
             numbered: list[str] = []
             acc_bytes = 0
             last_seen_line = 0
@@ -1860,25 +2202,95 @@ class MacAgent:
                     item = f"{idx}: {raw_line.rstrip(chr(13) + chr(10))}"
                     numbered.append(item)
                     acc_bytes += len(item.encode("utf-8", errors="replace")) + 1
-                    if acc_bytes > max_bytes + 4096:
+                    if acc_bytes > budget + 4096:
                         reached_eof = False
                         break
             if not numbered and s > last_seen_line and last_seen_line > 0:
-                return {"ok": False, "error": f"start_line {s} exceeds total lines ({last_seen_line}) in {path}"}
+                return {
+                    "ok": False,
+                    "path": str(path),
+                    "error": f"start_line {s} exceeds total lines ({last_seen_line}) in {path}",
+                }
             shown_end = s + len(numbered) - 1 if numbered else s
             total_label = str(last_seen_line) if reached_eof else f">={last_seen_line}"
             header = f"[{path} lines {s}-{shown_end} of {total_label}]\n"
-            out = header + "\n".join(numbered)
-            return {"ok": True, "output": _truncate(redact_secrets(out), max_bytes)}
+            out = _truncate(redact_secrets(header + "\n".join(numbered)), budget)
+            return {"ok": True, "path": str(path), "output": out}
 
         with path.open("rb") as fh:
-            chunk = fh.read(max_bytes + 1)
-        truncated = len(chunk) > max_bytes
-        text = chunk[:max_bytes].decode("utf-8", errors="replace")
+            chunk = fh.read(budget + 1)
+        truncated = len(chunk) > budget
+        text = chunk[:budget].decode("utf-8", errors="replace")
         if truncated:
-            remaining = max(0, file_size - max_bytes)
+            remaining = max(0, file_size - budget)
             text += f"\n\n...[truncated {remaining} bytes]"
-        return {"ok": True, "output": redact_secrets(text)}
+        return {"ok": True, "path": str(path), "output": redact_secrets(text)}
+
+    async def handle_fs_read(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_path = params.get("path")
+        raw_paths = params.get("paths")
+        has_single = bool(raw_path)
+        has_batch = isinstance(raw_paths, list) and len(raw_paths) > 0
+        if has_single == has_batch:
+            return {"ok": False, "error": "Provide exactly one of 'path' (single file) or 'paths' (non-empty array)."}
+
+        mode = str(params.get("mode", "content") or "content").strip().lower()
+        if mode not in ("content", "outline"):
+            return {"ok": False, "error": f"Invalid mode '{mode}'; expected 'content' or 'outline'."}
+        max_bytes = max(1, min(int(params.get("max_bytes", 32768)), 131072))
+
+        if has_single:
+            res = self._read_single_file(
+                str(raw_path),
+                start_line=params.get("start_line"),
+                end_line=params.get("end_line"),
+                mode=mode,
+                budget=max_bytes,
+                batch_mode=False,
+            )
+            if not res["ok"]:
+                return {"ok": False, "error": res.get("error", "Read failed")}
+            return {"ok": True, "output": res["output"]}
+
+        if len(raw_paths) > 15:
+            return {"ok": False, "error": f"Batch 'paths' limit is 15 files (got {len(raw_paths)})."}
+
+        remaining_budget = max_bytes
+        sections: list[str] = []
+        ok_count = 0
+        for idx, spec in enumerate(raw_paths):
+            remaining_files = len(raw_paths) - idx
+            soft_cap = max(256, remaining_budget // max(1, remaining_files))
+            if isinstance(spec, str):
+                item_path, s_ln, e_ln = spec, None, None
+            elif isinstance(spec, dict) and spec.get("path"):
+                item_path = str(spec["path"])
+                s_ln = spec.get("start_line")
+                e_ln = spec.get("end_line")
+            else:
+                sections.append(f"=== [item {idx}] ERROR: missing path ===")
+                continue
+
+            res = self._read_single_file(
+                item_path,
+                start_line=s_ln,
+                end_line=e_ln,
+                mode=mode,
+                budget=soft_cap,
+                batch_mode=True,
+            )
+            if res["ok"]:
+                ok_count += 1
+                block = f"=== {res['path']} ===\n{res['output']}"
+            else:
+                tag = f"SKIPPED ({res['skipped']})" if res.get("skipped") else "ERROR"
+                block = f"=== {res['path']} [{tag}] ===\n{res.get('error', '')}"
+            used = len(block.encode("utf-8", errors="replace"))
+            remaining_budget = max(0, remaining_budget - used)
+            sections.append(block)
+
+        combined = "\n\n".join(sections)
+        return {"ok": ok_count > 0 or len(raw_paths) == 0, "output": combined, "error": combined}
 
     async def handle_fs_write(self, params: dict[str, Any]) -> dict[str, Any]:
         path = self._resolve_allowed_path(str(params["path"]))
@@ -1953,51 +2365,543 @@ class MacAgent:
             out += f"\n\n...[showing {max_results} of {total} matches]"
         return {"ok": True, "output": _truncate(redact_secrets(out), self.max_output_bytes)}
 
-    async def handle_fs_patch(self, params: dict[str, Any]) -> dict[str, Any]:
-        path = self._resolve_allowed_path(str(params["path"]))
-        if not path.is_file():
-            return {"ok": False, "error": f"File not found: {path}"}
-        old_text = str(params.get("old_text", ""))
-        new_text = str(params.get("new_text", ""))
-        replace_all = bool(params.get("replace_all", False))
-        if not old_text:
-            return {"ok": False, "error": "old_text must be non-empty"}
-        async with self._lock_for_file(path):
-            original = path.read_text(encoding="utf-8")
-            count = original.count(old_text)
-            if count == 0:
-                return {"ok": False, "error": f"old_text not found in {path}"}
-            if count > 1 and not replace_all:
-                return {
-                    "ok": False,
-                    "error": f"old_text matched {count} times in {path}; include more surrounding context or set replace_all=true",
-                }
-            updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
-            tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(4)}.mcp_patch_tmp")
-            try:
-                tmp_path.write_text(updated, encoding="utf-8")
+    def _atomic_write_bytes(self, path: Path, raw_bytes: bytes, mode: int | None = None) -> None:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".mcp_patch_tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+            if mode is not None:
                 try:
-                    shutil.copymode(path, tmp_path)
+                    os.chmod(tmp_path, mode)
                 except Exception:
                     pass
-                os.replace(tmp_path, path)
-            finally:
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
-        diff_lines = list(
-            difflib.unified_diff(
-                original.splitlines(),
-                updated.splitlines(),
-                fromfile=f"a/{path.name}",
-                tofile=f"b/{path.name}",
-                lineterm="",
-                n=2,
-            )
-        )
-        replaced_n = count if replace_all else 1
-        logger.info("fs_patch path=%s replacements=%d", path, replaced_n)
-        summary = f"Patched {path} ({replaced_n} replacement(s)):\n" + "\n".join(diff_lines[:120])
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    async def _create_checkpoint(self, file_states: dict[Path, dict[str, Any]]) -> str:
+        # Prefer non-intrusive git stash create when all edited files belong to a git repo
+        first_path = next(iter(file_states.keys()))
+        git_bin = shutil.which("git")
+        if git_bin:
+            try:
+                p_top = await asyncio.create_subprocess_exec(
+                    git_bin,
+                    "-C",
+                    str(first_path.parent),
+                    "rev-parse",
+                    "--show-toplevel",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                top_b, _ = await asyncio.wait_for(p_top.communicate(), timeout=3.0)
+                if p_top.returncode == 0:
+                    repo_root = Path(top_b.decode("utf-8", errors="replace").strip()).resolve()
+                    if all(
+                        (p == repo_root or repo_root in p.parents)
+                        for p in file_states.keys()
+                    ):
+                        p_st = await asyncio.create_subprocess_exec(
+                            git_bin,
+                            "-C",
+                            str(repo_root),
+                            "stash",
+                            "create",
+                            "mcp-checkpoint",
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        sha_b, _ = await asyncio.wait_for(p_st.communicate(), timeout=5.0)
+                        sha = sha_b.decode("utf-8", errors="replace").strip()
+                        if p_st.returncode == 0 and sha:
+                            return f"git:{sha}"
+                        # Working tree clean vs HEAD -> return HEAD sha
+                        p_head = await asyncio.create_subprocess_exec(
+                            git_bin,
+                            "-C",
+                            str(repo_root),
+                            "rev-parse",
+                            "HEAD",
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        head_b, _ = await asyncio.wait_for(p_head.communicate(), timeout=3.0)
+                        head_sha = head_b.decode("utf-8", errors="replace").strip()
+                        if p_head.returncode == 0 and head_sha:
+                            return f"git-head:{head_sha}"
+            except Exception:
+                pass
+
+        # Fallback: 0600 file backup under <task_log_dir>/checkpoints/<uuid>/
+        cp_id = secrets.token_hex(6)
+        cp_dir = self.tasks.log_dir / "checkpoints" / cp_id
+        cp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(cp_dir, 0o700)
+        except Exception:
+            pass
+        manifest: list[dict[str, str]] = []
+        for idx, (p, st) in enumerate(file_states.items()):
+            bak = cp_dir / f"{idx}_{p.name}"
+            bak.write_bytes(st["orig_bytes"])
+            try:
+                os.chmod(bak, 0o600)
+            except Exception:
+                pass
+            manifest.append({"original": str(p), "backup": bak.name})
+        manifest_path = cp_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        try:
+            os.chmod(manifest_path, 0o600)
+        except Exception:
+            pass
+        return f"dir:{cp_dir}"
+
+    async def handle_fs_patch(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_path = params.get("path")
+        raw_edits = params.get("edits")
+        has_single = bool(raw_path)
+        has_multi = isinstance(raw_edits, list) and len(raw_edits) > 0
+        if has_single == has_multi:
+            return {"ok": False, "error": "Provide exactly one of 'path' (single file) or 'edits' (non-empty array)."}
+
+        if has_single:
+            edit_list: list[dict[str, Any]] = [
+                {
+                    "path": str(raw_path),
+                    "old_text": str(params.get("old_text", "")),
+                    "new_text": str(params.get("new_text", "")),
+                    "replace_all": bool(params.get("replace_all", False)),
+                    "expected_sha256": params.get("expected_sha256"),
+                }
+            ]
+        else:
+            if len(raw_edits) > 20:
+                return {"ok": False, "error": f"Multi-file 'edits' limit is 20 items (got {len(raw_edits)})."}
+            edit_list = []
+            for idx, item in enumerate(raw_edits):
+                if not isinstance(item, dict) or not item.get("path"):
+                    return {"ok": False, "error": f"edits[{idx}] missing required 'path' (failed_edit_index={idx})."}
+                edit_list.append(
+                    {
+                        "path": str(item["path"]),
+                        "old_text": str(item.get("old_text", "")),
+                        "new_text": str(item.get("new_text", "")),
+                        "replace_all": bool(item.get("replace_all", False)),
+                        "expected_sha256": item.get("expected_sha256"),
+                    }
+                )
+
+        fuzzy_match = bool(params.get("fuzzy_match", False))
+        dry_run = bool(params.get("dry_run", False))
+        checkpoint = bool(params.get("checkpoint", False))
+        verify_cmd = str(params.get("verify_cmd") or "").strip()
+        verify_cwd_raw = params.get("verify_cwd")
+        verify_timeout = max(1, min(int(params.get("verify_timeout", 30) or 30), 60))
+
+        # Pre-validate verify_cmd & verify_cwd before touching any file
+        if verify_cmd:
+            blocked = self._check_command_safe(verify_cmd)
+            if blocked:
+                return {"ok": False, "error": f"verify_cmd rejected: {blocked}"}
+        verify_cwd: Path | None = None
+        if verify_cwd_raw:
+            verify_cwd = self._resolve_allowed_path(str(verify_cwd_raw))
+            if not verify_cwd.is_dir():
+                return {"ok": False, "error": f"verify_cwd is not a directory: {verify_cwd}"}
+
+        # Resolve all target paths first (fail fast before acquiring locks)
+        resolved_edits: list[tuple[int, Path, dict[str, Any]]] = []
+        unique_paths: set[Path] = set()
+        for idx, ed in enumerate(edit_list):
+            if not ed["old_text"]:
+                return {"ok": False, "error": f"old_text must be non-empty (failed_edit_index={idx})"}
+            try:
+                p = self._resolve_allowed_path(ed["path"])
+            except Exception as exc:
+                return {"ok": False, "error": f"{exc} (failed_edit_index={idx})"}
+            if not p.is_file():
+                return {"ok": False, "error": f"File not found: {p} (failed_edit_index={idx})"}
+            resolved_edits.append((idx, p, ed))
+            unique_paths.add(p)
+
+        sorted_paths = sorted(unique_paths, key=lambda x: str(x))
+
+        # Acquire all per-file locks in sorted order to prevent deadlocks
+        async with contextlib.AsyncExitStack() as stack:
+            for p in sorted_paths:
+                await stack.enter_async_context(self._lock_for_file(p))
+
+            # Phase 1: In-memory simulation & optimistic lock check
+            file_states: dict[Path, dict[str, Any]] = {}
+            for p in sorted_paths:
+                orig_bytes = p.read_bytes()
+                mode = stat.S_IMODE(p.stat().st_mode)
+                has_bom = orig_bytes.startswith(codecs.BOM_UTF8)
+                body_bytes = orig_bytes[len(codecs.BOM_UTF8) :] if has_bom else orig_bytes
+                raw_text = body_bytes.decode("utf-8")
+                crlf_count = raw_text.count("\r\n")
+                lf_count = raw_text.count("\n") - crlf_count
+                eol = "\r\n" if crlf_count > lf_count else "\n"
+                norm_text = raw_text.replace("\r\n", "\n")
+                file_states[p] = {
+                    "orig_bytes": orig_bytes,
+                    "orig_norm": norm_text,
+                    "current_norm": norm_text,
+                    "mode": mode,
+                    "has_bom": has_bom,
+                    "eol": eol,
+                    "sha256": hashlib.sha256(orig_bytes).hexdigest(),
+                    "replacements": 0,
+                }
+
+            for idx, p, ed in resolved_edits:
+                st = file_states[p]
+                exp_sha = ed.get("expected_sha256")
+                if exp_sha and str(exp_sha).strip().lower() != st["sha256"].lower():
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"SHA-256 mismatch for {p} (failed_edit_index={idx}; "
+                            f"expected={exp_sha}, actual={st['sha256']}). Zero files modified."
+                        ),
+                    }
+                old_norm = ed["old_text"].replace("\r\n", "\n")
+                new_norm = ed["new_text"].replace("\r\n", "\n")
+                replace_all = bool(ed["replace_all"])
+                cur = st["current_norm"]
+
+                count = cur.count(old_norm)
+                if count > 0:
+                    if count > 1 and not replace_all:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"old_text matched {count} times in {p} (failed_edit_index={idx}); "
+                                "include more surrounding context or set replace_all=true. Zero files modified."
+                            ),
+                        }
+                    st["current_norm"] = (
+                        cur.replace(old_norm, new_norm) if replace_all else cur.replace(old_norm, new_norm, 1)
+                    )
+                    st["replacements"] += count if replace_all else 1
+                elif fuzzy_match:
+                    fuzzy_out, fuzzy_cnt = _fuzzy_replace(cur, old_norm, new_norm, replace_all=replace_all)
+                    if fuzzy_out is None:
+                        if fuzzy_cnt > 1:
+                            return {
+                                "ok": False,
+                                "error": (
+                                    f"fuzzy_match found {fuzzy_cnt} ambiguous matches in {p} (failed_edit_index={idx}). "
+                                    "Zero files modified."
+                                ),
+                            }
+                        return {
+                            "ok": False,
+                            "error": f"old_text not found in {p} even with fuzzy_match (failed_edit_index={idx}). Zero files modified.",
+                        }
+                    st["current_norm"] = fuzzy_out
+                    st["replacements"] += fuzzy_cnt
+                else:
+                    return {
+                        "ok": False,
+                        "error": f"old_text not found in {p} (failed_edit_index={idx}). Zero files modified.",
+                    }
+
+            # Build diffs
+            diff_sections: list[str] = []
+            total_replacements = 0
+            for p in sorted_paths:
+                st = file_states[p]
+                total_replacements += st["replacements"]
+                d_lines = list(
+                    difflib.unified_diff(
+                        st["orig_norm"].splitlines(),
+                        st["current_norm"].splitlines(),
+                        fromfile=f"a/{p.name}",
+                        tofile=f"b/{p.name}",
+                        lineterm="",
+                        n=2,
+                    )
+                )
+                diff_sections.append(
+                    f"--- {p} ({st['replacements']} replacement(s)) ---\n" + "\n".join(d_lines[:100])
+                )
+
+            if dry_run:
+                out = f"[dry_run=true | files={len(sorted_paths)} | replacements={total_replacements}]\n" + "\n\n".join(
+                    diff_sections
+                )
+                return {"ok": True, "output": _truncate(redact_secrets(out), self.max_output_bytes)}
+
+            # Phase 2: Optional checkpoint + atomic write preserving BOM/EOL/mode
+            checkpoint_ref: str | None = None
+            if checkpoint:
+                checkpoint_ref = await self._create_checkpoint(file_states)
+
+            written_paths: list[Path] = []
+            try:
+                for p in sorted_paths:
+                    st = file_states[p]
+                    final_text = st["current_norm"].replace("\n", st["eol"])
+                    final_bytes = (codecs.BOM_UTF8 if st["has_bom"] else b"") + final_text.encode("utf-8")
+                    self._atomic_write_bytes(p, final_bytes, mode=st["mode"])
+                    written_paths.append(p)
+            except Exception as write_exc:
+                for wp in written_paths:
+                    st = file_states[wp]
+                    try:
+                        self._atomic_write_bytes(wp, st["orig_bytes"], mode=st["mode"])
+                    except Exception:
+                        pass
+                return {"ok": False, "error": f"Write failed and rolled back: {write_exc}"}
+
+            # Optional verify_cmd safety airbag with automatic rollback
+            verify_summary = ""
+            if verify_cmd:
+                run_cwd = str(verify_cwd or resolved_edits[0][1].parent)
+                proc = await asyncio.create_subprocess_shell(
+                    verify_cmd,
+                    cwd=run_cwd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env={**os.environ, **NON_INTERACTIVE_ENV},
+                    start_new_session=True,
+                )
+                timed_out = False
+                try:
+                    v_out_b, v_err_b = await asyncio.wait_for(proc.communicate(), timeout=verify_timeout)
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    await _kill_process_group(proc, proc.pid)
+                    v_out_b, v_err_b = b"", f"verify_cmd timed out after {verify_timeout}s".encode("utf-8")
+
+                v_rc = -1 if timed_out else (proc.returncode if proc.returncode is not None else -1)
+                v_text = _strip_ansi(
+                    (v_out_b.decode("utf-8", errors="replace") + "\n" + v_err_b.decode("utf-8", errors="replace")).strip()
+                )
+                if v_rc != 0:
+                    for wp in written_paths:
+                        st = file_states[wp]
+                        try:
+                            self._atomic_write_bytes(wp, st["orig_bytes"], mode=st["mode"])
+                        except Exception as rb_exc:
+                            logger.error("Rollback failed for %s: %s", wp, rb_exc)
+                    err_report = (
+                        f"[rolled_back=true | verify_exit_code={v_rc} | files_restored={len(written_paths)}]\n"
+                        f"verify_cmd failed: {verify_cmd}\n"
+                        f"{_truncate(redact_secrets(v_text), 4000)}"
+                    )
+                    logger.warning("fs_patch verify_cmd failed (rc=%s); rolled back %d file(s)", v_rc, len(written_paths))
+                    return {"ok": False, "error": err_report}
+                verify_summary = f" | verify_exit_code=0"
+
+        logger.info("fs_patch files=%d replacements=%d checkpoint=%s", len(sorted_paths), total_replacements, checkpoint_ref)
+        cp_note = f" | checkpoint={checkpoint_ref}" if checkpoint_ref else ""
+        header = f"Patched {len(sorted_paths)} file(s) ({total_replacements} replacement(s){verify_summary}{cp_note}):\n"
+        summary = header + "\n\n".join(diff_sections)
         return {"ok": True, "output": _truncate(redact_secrets(summary), self.max_output_bytes)}
+
+    # -----------------------------------------------------------------------
+    # 1-Hop Ambient Node Pulse (v2.4.0)
+    # -----------------------------------------------------------------------
+    async def _pulse_tmux_sessions(self) -> list[dict[str, Any]]:
+        if not shutil.which("tmux"):
+            return []
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "tmux",
+                "list-sessions",
+                "-F",
+                "#{session_name}|#{session_windows}|#{session_attached}",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=1.5)
+            if proc.returncode != 0:
+                return []
+            sessions: list[dict[str, Any]] = []
+            for line in out_b.decode("utf-8", errors="replace").splitlines():
+                parts = line.split("|")
+                if len(parts) >= 3:
+                    sessions.append(
+                        {
+                            "name": parts[0],
+                            "windows": int(parts[1]) if parts[1].isdigit() else 1,
+                            "attached": parts[2] == "1",
+                        }
+                    )
+            return sessions[:20]
+        except Exception:
+            return []
+
+    async def _pulse_git_repos(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if (now - self._git_pulse_cache[0]) < 5.0:
+            return list(self._git_pulse_cache[1])
+        git_bin = shutil.which("git")
+        if not git_bin:
+            return []
+
+        repo_dirs: list[Path] = []
+        seen: set[Path] = set()
+        for root in self.allowed_roots:
+            if not root.is_dir():
+                continue
+            if (root / ".git").exists():
+                if root not in seen:
+                    seen.add(root)
+                    repo_dirs.append(root)
+            try:
+                for child in root.iterdir():
+                    if not child.is_dir() or child.name.startswith("."):
+                        continue
+                    if (child / ".git").exists():
+                        r = child.resolve()
+                        if r not in seen:
+                            seen.add(r)
+                            repo_dirs.append(r)
+                    else:
+                        # Depth 2 scan
+                        try:
+                            for sub in child.iterdir():
+                                if sub.is_dir() and not sub.name.startswith(".") and (sub / ".git").exists():
+                                    r = sub.resolve()
+                                    if r not in seen:
+                                        seen.add(r)
+                                        repo_dirs.append(r)
+                        except PermissionError:
+                            continue
+            except PermissionError:
+                continue
+
+        async def _probe_repo(repo: Path) -> dict[str, Any] | None:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    git_bin,
+                    "-C",
+                    str(repo),
+                    "status",
+                    "--porcelain=v1",
+                    "-b",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env={**os.environ, **NON_INTERACTIVE_ENV},
+                )
+                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=1.5)
+                if proc.returncode != 0:
+                    return None
+                lines = out_b.decode("utf-8", errors="replace").splitlines()
+                branch = "unknown"
+                ahead = 0
+                behind = 0
+                if lines and lines[0].startswith("## "):
+                    hdr = lines[0][3:]
+                    m_ab = re.search(r"\[(.*?)\]", hdr)
+                    if m_ab:
+                        ab = m_ab.group(1)
+                        ma = re.search(r"ahead\s+(\d+)", ab)
+                        mb = re.search(r"behind\s+(\d+)", ab)
+                        if ma:
+                            ahead = int(ma.group(1))
+                        if mb:
+                            behind = int(mb.group(1))
+                    branch = hdr.split("...", 1)[0].split(" ", 1)[0].strip()
+                dirty = sum(1 for ln in lines[1:] if ln.strip())
+                return {
+                    "path": str(repo),
+                    "branch": branch,
+                    "dirty_count": dirty,
+                    "ahead": ahead,
+                    "behind": behind,
+                }
+            except Exception:
+                return None
+
+        results = await asyncio.gather(*(_probe_repo(r) for r in repo_dirs[:15])) if repo_dirs else []
+        repos = [r for r in results if r is not None]
+        self._git_pulse_cache = (time.monotonic(), repos)
+        return repos
+
+    async def _pulse_listening_ports(self) -> list[dict[str, Any]]:
+        ports: list[dict[str, Any]] = []
+        seen: set[tuple[int, str]] = set()
+        try:
+            if sys.platform == "darwin" and shutil.which("lsof"):
+                proc = await asyncio.create_subprocess_exec(
+                    "lsof",
+                    "-iTCP",
+                    "-sTCP:LISTEN",
+                    "-nP",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=1.8)
+                for line in out_b.decode("utf-8", errors="replace").splitlines()[1:]:
+                    parts = line.split()
+                    if len(parts) < 9:
+                        continue
+                    pname = parts[0]
+                    addr = parts[-2] if parts[-1] == "(LISTEN)" else parts[-1]
+                    if ":" in addr:
+                        port_s = addr.rsplit(":", 1)[-1]
+                        if port_s.isdigit():
+                            key = (int(port_s), pname)
+                            if key not in seen:
+                                seen.add(key)
+                                ports.append({"port": key[0], "process": pname})
+            elif shutil.which("ss"):
+                proc = await asyncio.create_subprocess_exec(
+                    "ss",
+                    "-tlnp",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=1.8)
+                for line in out_b.decode("utf-8", errors="replace").splitlines()[1:]:
+                    parts = line.split()
+                    if len(parts) < 4:
+                        continue
+                    local_addr = parts[3]
+                    if ":" in local_addr:
+                        port_s = local_addr.rsplit(":", 1)[-1]
+                        if port_s.isdigit():
+                            m_proc = re.search(r'"([^"]+)"', line)
+                            pname = m_proc.group(1) if m_proc else ""
+                            key = (int(port_s), pname)
+                            if key not in seen:
+                                seen.add(key)
+                                ports.append({"port": key[0], "process": pname})
+        except Exception:
+            pass
+        return sorted(ports, key=lambda x: x["port"])[:30]
+
+    async def handle_node_pulse(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_git = bool(params.get("include_git", True))
+        include_ports = bool(params.get("include_ports", False))
+
+        t0 = time.monotonic()
+        tasks_summary = self.tasks.quick_summary()
+        active_tasks = [t for t in self.tasks.list_tasks() if t.get("status") == "running"][:10]
+
+        tmux_coro = self._pulse_tmux_sessions()
+        git_coro = self._pulse_git_repos() if include_git else asyncio.sleep(0, result=[])
+        port_coro = self._pulse_listening_ports() if include_ports else asyncio.sleep(0, result=[])
+        tmux_sessions, git_repos, listening_ports = await asyncio.gather(tmux_coro, git_coro, port_coro)
+
+        pulse: dict[str, Any] = {
+            "collected_ms": round((time.monotonic() - t0) * 1000, 1),
+            "tasks": {"summary": tasks_summary, "active": active_tasks},
+            "tmux_sessions": tmux_sessions,
+        }
+        if include_git:
+            pulse["git_repos"] = git_repos
+        if include_ports:
+            pulse["listening_ports"] = listening_ports
+        return {"ok": True, "output": pulse}
 
     # -----------------------------------------------------------------------
     # End-to-End Proxy Health Probe & 7-Layer NodeDoctor
@@ -2744,6 +3648,7 @@ class MacAgent:
             "fs_search": self.handle_fs_search,
             "fs_patch": self.handle_fs_patch,
             "node_doctor": self.handle_node_doctor,
+            "node_pulse": self.handle_node_pulse,
         }
         handler = handlers.get(action)
         if handler is None:
@@ -2831,7 +3736,7 @@ class MacAgent:
             "Authorization": f"Bearer {self.agent_token}",
             "X-Node-Id": self.node_id,
         }
-        base_caps = ["cli", "tasks", "fs", "coding", "doctor"]
+        base_caps = ["cli", "tasks", "fs", "coding", "doctor", "pulse"]
         if self.term is not None:
             base_caps.append(f"terminal:{self.term.name}")
 

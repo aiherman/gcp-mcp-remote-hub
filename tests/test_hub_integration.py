@@ -73,7 +73,7 @@ def live_hub(tmp_path_factory: pytest.TempPathFactory):
     os.environ["ADMIN_PASSWORD"] = "test-admin-pw"
     os.environ["HUB_DB_PATH"] = str(tmp / "hub.db")
     os.environ["TLS_CERT_PATH"] = str(cert_path)
-    os.environ["EXPECTED_AGENT_VERSION"] = "2.3.0"
+    os.environ["EXPECTED_AGENT_VERSION"] = "2.4.0"
     os.environ["MAX_OAUTH_CLIENTS"] = "3"
     os.environ["AGENT_TOKENS_JSON"] = json.dumps({"mac-mini": "tok_mini_secret", "mbp": "tok_mbp_secret"})
 
@@ -235,22 +235,23 @@ async def test_end_to_end_agent_mcp_doctor_and_probe_only(live_hub: dict) -> Non
                 assert r.status_code == 200
                 nodes = json.loads(r.json()["result"]["content"][0]["text"])
                 mini = next(n for n in nodes if n["node_id"] == "mac-mini")
-                if mini["status"] == "online" and mini.get("agent_version") == "2.3.0":
+                if mini["status"] == "online" and mini.get("agent_version") == "2.4.0":
                     break
                 await asyncio.sleep(0.15)
             else:
                 pytest.fail("mac-mini did not register online in time")
 
-            # 1) tools/list returns 11 tools with annotations
+            # 1) tools/list returns 12 tools with annotations (including run_pipeline)
             tl = await client.post(
                 f"{base}/mcp",
                 headers=mcp_headers,
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             )
             tools = tl.json()["result"]["tools"]
-            assert len(tools) == 11
+            assert len(tools) == 12
             assert all("annotations" in t for t in tools)
             assert any(t["name"] == "cluster_doctor" for t in tools)
+            assert any(t["name"] == "run_pipeline" for t in tools)
 
             # 2) Notification returns 202
             notif = await client.post(
@@ -263,7 +264,7 @@ async def test_end_to_end_agent_mcp_doctor_and_probe_only(live_hub: dict) -> Non
             # 3) X-Probe-Only handshake succeeds AND does NOT kick live mac-mini daemon
             probe = await agent._probe_wss_standalone()
             assert probe["probe_ok"] is True
-            assert probe["hub_version"] == "1.4.0"
+            assert probe["hub_version"] == "1.5.0"
             assert probe["daemon_online"] is True
             assert agent._active_ws is not None and not agent._active_ws.closed
 
@@ -331,14 +332,164 @@ async def test_end_to_end_agent_mcp_doctor_and_probe_only(live_hub: dict) -> Non
                 },
             )
             doc = json.loads(r_doc.json()["result"]["content"][0]["text"])
-            assert doc["hub"]["version"] == "1.4.0"
+            assert doc["hub"]["version"] == "1.5.0"
             assert doc["hub"]["tls_cert"]["status"] == "ok"
             assert "mac-mini" in doc["nodes"]
-            assert doc["nodes"]["mac-mini"]["runtime"]["agent_version"] == "2.3.0"
+            assert doc["nodes"]["mac-mini"]["runtime"]["agent_version"] == "2.4.0"
 
-            # 7) /api/doctor auth gate (401 without cookie, 200 with cookie)
+            # 7) list_nodes(detail="pulse") aggregates live pulse on mac-mini and degrades on offline mbp
+            r_pulse = await client.post(
+                f"{base}/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {"name": "list_nodes", "arguments": {"detail": "pulse", "include_ports": True}},
+                },
+            )
+            pulse_nodes = json.loads(r_pulse.json()["result"]["content"][0]["text"])
+            mini_p = next(n for n in pulse_nodes if n["node_id"] == "mac-mini")
+            mbp_p = next(n for n in pulse_nodes if n["node_id"] == "mbp")
+            assert isinstance(mini_p.get("pulse"), dict)
+            for key in ("tasks", "tmux_sessions", "git_repos", "listening_ports"):
+                assert key in mini_p["pulse"]
+            assert mbp_p.get("pulse") is None
+            assert mbp_p.get("pulse_warning") == "Node is offline"
+
+            # 8) AGENT_UPGRADE_REQUIRED guard when v1.5 params target < 2.4.0 Agent
+            hub_server = live_hub["hub_server"]
+            fake_old = hub_server.AgentSession(node_id="mbp", websocket=None, agent_version="2.3.0")
+            hub_server.registry.sessions["mbp"] = fake_old
+            try:
+                r_old = await client.post(
+                    f"{base}/mcp",
+                    headers=mcp_headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 8,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "fs_patch",
+                            "arguments": {
+                                "node_id": "mbp",
+                                "path": str(ws_dir / "x.txt"),
+                                "old_text": "a",
+                                "new_text": "b",
+                                "dry_run": True,
+                            },
+                        },
+                    },
+                )
+                old_res = r_old.json()["result"]
+                assert old_res["isError"] is True
+                assert "AGENT_UPGRADE_REQUIRED" in old_res["content"][0]["text"]
+            finally:
+                hub_server.registry.sessions.pop("mbp", None)
+
+            # 9) run_pipeline: template interpolation, stop_on_error, continue_on_error, anti-recursion
+            pipe_file = ws_dir / "pipe_demo.txt"
+            r_pipe = await client.post(
+                f"{base}/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_pipeline",
+                        "arguments": {
+                            "return_all_steps": True,
+                            "steps": [
+                                {"id": "nodes", "tool": "list_nodes", "arguments": {}},
+                                {
+                                    "id": "w",
+                                    "tool": "fs_write",
+                                    "arguments": {
+                                        "node_id": "{{steps.nodes.json.0.node_id}}",
+                                        "path": str(pipe_file),
+                                        "content": "hello-from-{{steps.nodes.json.0.node_id}}\n",
+                                    },
+                                },
+                                {
+                                    "id": "r",
+                                    "tool": "fs_read",
+                                    "arguments": {
+                                        "node_id": "{{steps.nodes.json.0.node_id}}",
+                                        "path": str(pipe_file),
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                },
+            )
+            pipe_res = r_pipe.json()["result"]
+            assert pipe_res["isError"] is False
+            pipe_data = json.loads(pipe_res["content"][0]["text"])
+            assert pipe_data["ok"] is True
+            assert len(pipe_data["steps"]) == 3
+            assert "hello-from-mac-mini" in pipe_data["steps"][-1]["output"]
+
+            # Anti-recursion check
+            r_rec = await client.post(
+                f"{base}/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_pipeline",
+                        "arguments": {
+                            "steps": [{"id": "nested", "tool": "run_pipeline", "arguments": {"steps": []}}]
+                        },
+                    },
+                },
+            )
+            assert r_rec.json()["result"]["isError"] is True
+            assert "nested" in r_rec.json()["result"]["content"][0]["text"].lower() or "禁止" in r_rec.json()["result"]["content"][0]["text"]
+
+            # continue_on_error keeps going after a failing step
+            r_cont = await client.post(
+                f"{base}/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_pipeline",
+                        "arguments": {
+                            "stop_on_error": True,
+                            "return_all_steps": True,
+                            "steps": [
+                                {
+                                    "id": "bad",
+                                    "tool": "fs_read",
+                                    "arguments": {"node_id": "mac-mini", "path": str(ws_dir / "missing.txt")},
+                                    "continue_on_error": True,
+                                },
+                                {
+                                    "id": "good",
+                                    "tool": "fs_read",
+                                    "arguments": {"node_id": "mac-mini", "path": str(pipe_file)},
+                                },
+                            ],
+                        },
+                    },
+                },
+            )
+            cont_data = json.loads(r_cont.json()["result"]["content"][0]["text"])
+            assert len(cont_data["steps"]) == 2
+            assert cont_data["steps"][0]["ok"] is False
+            assert cont_data["steps"][1]["ok"] is True
+
+            # 10) /api/doctor & /api/freeze auth gate (401 without cookie, 200 with cookie)
             unauth = await client.post(f"{base}/api/doctor")
             assert unauth.status_code == 401
+            unauth_freeze = await client.post(f"{base}/api/freeze", json={"frozen": True})
+            assert unauth_freeze.status_code == 401
 
             login = await client.post(
                 f"{base}/status/login",
@@ -348,11 +499,97 @@ async def test_end_to_end_agent_mcp_doctor_and_probe_only(live_hub: dict) -> Non
             assert login.status_code == 303
             authed_doc = await client.post(f"{base}/api/doctor?node_id=mac-mini")
             assert authed_doc.status_code == 200
-            assert authed_doc.json()["hub"]["version"] == "1.4.0"
+            assert authed_doc.json()["hub"]["version"] == "1.5.0"
+
+            # Enable readonly_freeze
+            fr_on = await client.post(f"{base}/api/freeze", json={"frozen": True})
+            assert fr_on.status_code == 200
+            assert fr_on.json()["readonly_freeze"] is True
 
             st = await client.get(f"{base}/api/status")
             assert st.status_code == 200
             assert st.json()["hub"]["tls_cert"]["status"] == "ok"
+            assert st.json()["hub"]["readonly_freeze"] is True
+
+            # Write tools must be blocked with READONLY_FREEZE_ACTIVE
+            for idx, (tname, targs) in enumerate(
+                [
+                    ("exec_cli", {"node_id": "mac-mini", "command": "echo hi"}),
+                    ("fs_write", {"node_id": "mac-mini", "path": str(pipe_file), "content": "x"}),
+                    ("fs_patch", {"node_id": "mac-mini", "path": str(pipe_file), "old_text": "a", "new_text": "b", "dry_run": True}),
+                    ("iterm_send", {"node_id": "mac-mini", "command": "ls"}),
+                    ("task_manage", {"node_id": "mac-mini", "action": "kill", "task_id": tid}),
+                ],
+                start=20,
+            ):
+                r_blk = await client.post(
+                    f"{base}/mcp",
+                    headers=mcp_headers,
+                    json={"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": tname, "arguments": targs}},
+                )
+                blk_res = r_blk.json()["result"]
+                assert blk_res["isError"] is True, f"{tname} should be blocked during freeze"
+                assert "READONLY_FREEZE_ACTIVE" in blk_res["content"][0]["text"]
+
+            # Write step inside run_pipeline must also be blocked, while read-only pipeline succeeds
+            r_pipe_w = await client.post(
+                f"{base}/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_pipeline",
+                        "arguments": {
+                            "steps": [
+                                {"id": "w", "tool": "fs_write", "arguments": {"node_id": "mac-mini", "path": str(pipe_file), "content": "nope"}}
+                            ]
+                        },
+                    },
+                },
+            )
+            assert r_pipe_w.json()["result"]["isError"] is True
+            assert "READONLY_FREEZE_ACTIVE" in r_pipe_w.json()["result"]["content"][0]["text"]
+
+            r_pipe_ro = await client.post(
+                f"{base}/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 31,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_pipeline",
+                        "arguments": {
+                            "steps": [
+                                {"id": "r", "tool": "fs_read", "arguments": {"node_id": "mac-mini", "path": str(pipe_file)}}
+                            ]
+                        },
+                    },
+                },
+            )
+            assert r_pipe_ro.json()["result"]["isError"] is False
+
+            # Unfreeze and verify writes succeed again
+            fr_off = await client.post(f"{base}/api/freeze", json={"frozen": False})
+            assert fr_off.status_code == 200
+            assert fr_off.json()["readonly_freeze"] is False
+
+            r_ok_again = await client.post(
+                f"{base}/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 32,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fs_write",
+                        "arguments": {"node_id": "mac-mini", "path": str(pipe_file), "content": "unfrozen\n"},
+                    },
+                },
+            )
+            assert r_ok_again.json()["result"]["isError"] is False
     finally:
         agent_task.cancel()
         try:
