@@ -58,7 +58,7 @@ try:
 except ImportError:
     iterm2 = None
 
-AGENT_VERSION = "2.4.0"
+AGENT_VERSION = "2.4.1"
 
 
 def _setup_logging() -> logging.Logger:
@@ -410,6 +410,62 @@ def _truncate(text: str, max_bytes: int) -> str:
         return text
     head = encoded[:max_bytes].decode("utf-8", errors="ignore")
     return f"{head}\n\n...[truncated {len(encoded) - max_bytes} bytes]"
+
+
+def _clean_cli_output(text: str) -> str:
+    """Strip ANSI codes, collapse carriage-return progress bars, and fold 4+ consecutive identical lines."""
+    if not text:
+        return ""
+    cleaned = _strip_ansi(text).replace("\r\n", "\n")
+    collapsed_lines: list[str] = []
+    for raw_line in cleaned.split("\n"):
+        if "\r" in raw_line:
+            # Keep last non-empty overwrite segment (collapses docker/curl/crane progress bars)
+            segs = [s for s in raw_line.split("\r") if s.strip()]
+            raw_line = segs[-1] if segs else ""
+        collapsed_lines.append(raw_line.rstrip())
+
+    # Fold runs of >= 4 consecutive identical non-empty lines
+    out_lines: list[str] = []
+    i = 0
+    n = len(collapsed_lines)
+    while i < n:
+        line = collapsed_lines[i]
+        j = i + 1
+        if line:
+            while j < n and collapsed_lines[j] == line:
+                j += 1
+        run_len = j - i
+        if run_len >= 4:
+            out_lines.append(line)
+            out_lines.append(f"... (repeated {run_len - 1} more times)")
+        else:
+            out_lines.extend(collapsed_lines[i:j])
+        i = j
+    return "\n".join(out_lines)
+
+
+def _truncate_head_tail(text: str, max_bytes: int, head_ratio: float = 0.25) -> tuple[str, int]:
+    """Return (shaped_text, omitted_bytes) keeping head_ratio of budget at top and remainder at tail."""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text, 0
+    head_budget = max(256, int(max_bytes * head_ratio))
+    tail_budget = max(256, max_bytes - head_budget)
+    if head_budget + tail_budget > max_bytes:
+        head_budget = max_bytes // 4
+        tail_budget = max_bytes - head_budget
+    head_s = encoded[:head_budget].decode("utf-8", errors="ignore")
+    tail_s = encoded[-tail_budget:].decode("utf-8", errors="ignore")
+    # Snap cleanly to newline boundaries when reasonable
+    nl_h = head_s.rfind("\n")
+    if nl_h > len(head_s) // 2:
+        head_s = head_s[:nl_h]
+    nl_t = tail_s.find("\n")
+    if 0 <= nl_t < len(tail_s) // 2:
+        tail_s = tail_s[nl_t + 1 :]
+    omitted = max(0, len(encoded) - len(head_s.encode("utf-8")) - len(tail_s.encode("utf-8")))
+    return f"{head_s}\n\n...[omitted {omitted} bytes]...\n\n{tail_s}", omitted
 
 
 def _sanitize_session_name(name: str | None) -> str:
@@ -940,7 +996,7 @@ class TaskManager:
         start_line: int | None = None,
         end_line: int | None = None,
         grep: str | None = None,
-        max_bytes: int = 28000,
+        max_bytes: int = 8192,
         header_extra: str = "",
     ) -> str:
         t = self.get(task_id)
@@ -1038,7 +1094,7 @@ class TaskManager:
         wait_sec: int = 25,
         until_regex: str | None = None,
         tail_lines: int = 80,
-        max_bytes: int = 28000,
+        max_bytes: int = 8192,
     ) -> str:
         t = self.get(task_id)
         max_wait = max(1, min(int(wait_sec), 55))
@@ -1677,13 +1733,14 @@ class MacAgent:
                 "proxy_url": self.proxy_url,
                 "allowed_roots": [str(p) for p in self.allowed_roots],
                 "ssh_targets": sorted(self.ssh_targets.keys()),
+                "presets": sorted(self.presets.keys()),
             },
             sort_keys=True,
         ).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:12]
 
     def _apply_reloadable_config(self, config: dict[str, Any]) -> None:
-        self.max_output_bytes: int = int(config.get("max_output_bytes", 32768))
+        self.max_output_bytes: int = int(config.get("max_output_bytes", 8192))
         raw_cwd = config.get("default_cwd") or "~"
         self.default_cwd: str = str(Path(raw_cwd).expanduser())
         self.allowed_roots: list[Path] = [
@@ -1693,6 +1750,12 @@ class MacAgent:
             config.get("denied_file_patterns") or DEFAULT_DENIED_FILE_PATTERNS
         )
         self.ssh_targets: dict[str, dict[str, Any]] = config.get("ssh_targets") or {}
+        raw_presets = config.get("presets") or {}
+        self.presets: dict[str, str] = (
+            {str(k).strip(): str(v).strip() for k, v in raw_presets.items() if str(k).strip() and str(v).strip()}
+            if isinstance(raw_presets, dict)
+            else {}
+        )
         patterns = config.get("blocked_command_patterns") or DEFAULT_BLOCKED_PATTERNS
         self.blocked_regexes = [re.compile(p, re.IGNORECASE) for p in patterns]
 
@@ -1771,6 +1834,7 @@ class MacAgent:
                     "type": "hello_update",
                     "capabilities": self._active_caps,
                     "ssh_targets": sorted(self.ssh_targets.keys()),
+                    "presets": sorted(self.presets.keys()),
                     "config_sha256": self._config_sha256,
                     "active_tasks": self.tasks.active_count(),
                 }
@@ -1806,12 +1870,78 @@ class MacAgent:
             return "Command blocked by agent safety policy (private key read/exfiltration denied; use -i for SSH/SCP auth)"
         return None
 
-    def _resolve_allowed_path(self, raw_path: str) -> Path:
+    def _spill_output_dir(self) -> Path:
+        return (self.tasks.log_dir / "outputs").resolve()
+
+    def _prune_spill_files(self, out_dir: Path, max_files: int = 50, max_age_sec: float = 86400.0) -> None:
+        try:
+            now = time.time()
+            files = sorted(
+                (p for p in out_dir.iterdir() if p.is_file() and p.suffix == ".log"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for idx, p in enumerate(files):
+                try:
+                    age = now - p.stat().st_mtime
+                    if idx >= max_files or age > max_age_sec:
+                        p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _shape_and_spill_output(
+        self,
+        text: str,
+        max_bytes: int,
+        *,
+        label: str = "cli",
+        raw: bool = False,
+    ) -> str:
+        """Clean ANSI/progress/duplicates, redact secrets, and spill full text to 0600 file if over budget."""
+        processed = text if raw else _clean_cli_output(text)
+        redacted = redact_secrets(processed.strip())
+        encoded = redacted.encode("utf-8", errors="replace")
+        if len(encoded) <= max_bytes:
+            return redacted
+
+        spill_hint = ""
+        try:
+            out_dir = self._spill_output_dir()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(out_dir, 0o700)
+            except Exception:
+                pass
+            safe_lbl = re.sub(r"[^a-zA-Z0-9_-]", "", label)[:16] or "cli"
+            fname = f"{int(time.time())}_{secrets.token_hex(4)}_{safe_lbl}.log"
+            spill_path = out_dir / fname
+            spill_path.write_text(redacted, encoding="utf-8")
+            try:
+                os.chmod(spill_path, 0o600)
+            except Exception:
+                pass
+            self._prune_spill_files(out_dir)
+            spill_hint = (
+                f"\n[full output ({len(encoded)} bytes) saved to {spill_path}; "
+                "use fs_read(start_line/end_line) or fs_search to inspect]"
+            )
+        except Exception as exc:
+            logger.debug("Failed to spill oversized output: %s", exc)
+
+        shaped, _ = _truncate_head_tail(redacted, max_bytes, head_ratio=0.25)
+        return shaped + spill_hint
+
+    def _resolve_allowed_path(self, raw_path: str, *, allow_spill_read: bool = False) -> Path:
         target = Path(raw_path).expanduser().resolve()
         for pat in self.denied_file_patterns:
             if fnmatch.fnmatch(target.name, pat):
                 raise PermissionError(f"Access to sensitive file '{target.name}' is blocked by agent policy.")
-        for root in self.allowed_roots:
+        roots = list(self.allowed_roots)
+        if allow_spill_read:
+            roots.append(self._spill_output_dir())
+        for root in roots:
             try:
                 target.relative_to(root)
                 return target
@@ -1898,9 +2028,18 @@ class MacAgent:
         )
 
     async def handle_exec_cli(self, params: dict[str, Any]) -> dict[str, Any]:
+        preset_name = str(params.get("preset") or "").strip()
         command = str(params.get("command", "")).strip()
+        if preset_name:
+            if preset_name not in self.presets:
+                avail = sorted(self.presets.keys())
+                return {
+                    "ok": False,
+                    "error": f"Unknown preset '{preset_name}'. Configured presets: {avail}",
+                }
+            command = self.presets[preset_name]
         if not command:
-            return {"ok": False, "error": "Empty command"}
+            return {"ok": False, "error": "Empty command (provide 'command' or 'preset')"}
         blocked = self._check_command_safe(command)
         if blocked:
             logger.warning("BLOCKED exec_cli: %s", command)
@@ -1912,6 +2051,23 @@ class MacAgent:
         cwd = params.get("cwd")
         background = bool(params.get("background", False))
         promote_on_timeout = bool(params.get("promote_on_timeout", False))
+        grep_pat = (params.get("grep") or "").strip() or None
+        tail_lines_val = params.get("tail_lines")
+        tail_lines = max(1, min(int(tail_lines_val), 2000)) if tail_lines_val is not None else None
+        raw_mode = bool(params.get("raw", False))
+        req_max_bytes = params.get("max_bytes")
+        out_budget = (
+            max(512, min(int(req_max_bytes), 65536))
+            if req_max_bytes is not None
+            else self.max_output_bytes
+        )
+        compiled_grep: re.Pattern[str] | None = None
+        if grep_pat:
+            try:
+                compiled_grep = re.compile(grep_pat, re.IGNORECASE)
+            except re.error as exc:
+                return {"ok": False, "error": f"Invalid grep regex: {exc}"}
+
         t0 = time.monotonic()
 
         proc = await self._spawn_cli(command, ssh_target, shell, cwd)
@@ -1920,7 +2076,7 @@ class MacAgent:
             task = await self.tasks.start(proc, command, ssh_target or "local")
             logger.info("exec_cli[bg] task_id=%s target=%s cmd=%r", task.task_id, task.target, command)
             preview = await self.tasks.read_output(
-                task.task_id, tail_lines=40, max_bytes=self.max_output_bytes
+                task.task_id, tail_lines=tail_lines or 40, grep=grep_pat, max_bytes=out_budget
             )
             return {"ok": True, "output": preview}
 
@@ -1938,7 +2094,11 @@ class MacAgent:
                         pass
             if not task.running:
                 out = await self.tasks.read_output(
-                    task.task_id, offset=0, max_bytes=self.max_output_bytes
+                    task.task_id,
+                    offset=0 if tail_lines is None else None,
+                    tail_lines=tail_lines or 80,
+                    grep=grep_pat,
+                    max_bytes=out_budget,
                 )
                 logger.info(
                     "exec_cli[promote] target=%s rc=%s elapsed=%ss cmd=%r",
@@ -1949,7 +2109,7 @@ class MacAgent:
                 )
                 return {"ok": task.exit_code == 0, "output": out, "error": out}
             preview = await self.tasks.read_output(
-                task.task_id, offset=0, max_bytes=self.max_output_bytes
+                task.task_id, offset=0, grep=grep_pat, max_bytes=out_budget
             )
             banner = (
                 f"[promoted_to_background after {timeout}s — process kept running; "
@@ -1973,13 +2133,31 @@ class MacAgent:
         elapsed = round(time.monotonic() - t0, 2)
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
-        combined = f"[exit_code={proc.returncode} | elapsed={elapsed}s]\n"
-        if stdout:
-            combined += stdout
+        body = stdout
         if stderr:
-            combined += f"\n--- stderr ---\n{stderr}"
+            body = f"{body}\n--- stderr ---\n{stderr}" if body else f"--- stderr ---\n{stderr}"
+        if not raw_mode:
+            body = _clean_cli_output(body)
+
+        filter_notes: list[str] = []
+        if compiled_grep is not None:
+            all_lines = body.splitlines()
+            matched = [ln for ln in all_lines if compiled_grep.search(ln)]
+            filter_notes.append(f"grep={len(matched)}/{len(all_lines)}")
+            body = "\n".join(matched)
+        if tail_lines is not None:
+            all_lines = body.splitlines()
+            if len(all_lines) > tail_lines:
+                filter_notes.append(f"tail={tail_lines}/{len(all_lines)}")
+                body = "\n".join(all_lines[-tail_lines:])
+
+        meta_parts = [f"exit_code={proc.returncode}", f"elapsed={elapsed}s"]
+        if preset_name:
+            meta_parts.append(f"preset={preset_name}")
+        meta_parts.extend(filter_notes)
+        combined = f"[{' | '.join(meta_parts)}]\n{body}" if body else f"[{' | '.join(meta_parts)}]"
         logger.info("exec_cli target=%s rc=%s elapsed=%ss cmd=%r", ssh_target or "local", proc.returncode, elapsed, command)
-        cleaned = _truncate(redact_secrets(combined.strip()), self.max_output_bytes)
+        cleaned = self._shape_and_spill_output(combined, out_budget, label=preset_name or "cli", raw=True)
         return {"ok": proc.returncode == 0, "output": cleaned, "error": cleaned}
 
     async def handle_task_manage(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2146,7 +2324,7 @@ class MacAgent:
         batch_mode: bool,
     ) -> dict[str, Any]:
         try:
-            path = self._resolve_allowed_path(raw_path)
+            path = self._resolve_allowed_path(raw_path, allow_spill_read=True)
         except Exception as exc:
             return {"ok": False, "path": raw_path, "error": str(exc)}
         if not path.is_file():
@@ -2307,7 +2485,7 @@ class MacAgent:
         query = str(params.get("query", ""))
         if not query:
             return {"ok": False, "error": "Missing required parameter: query"}
-        target = self._resolve_allowed_path(str(params.get("path", ".")))
+        target = self._resolve_allowed_path(str(params.get("path", ".")), allow_spill_read=True)
         if not target.exists():
             return {"ok": False, "error": f"Path not found: {target}"}
         max_results = max(1, min(int(params.get("max_results", 50)), 200))
@@ -3789,6 +3967,7 @@ class MacAgent:
                                 "platform": f"{platform.system()} {platform.release()}",
                                 "capabilities": caps,
                                 "ssh_targets": sorted(self.ssh_targets.keys()),
+                                "presets": sorted(self.presets.keys()),
                                 "active_tasks": self.tasks.active_count(),
                                 "reconnect_count": self._reconnect_count,
                                 "last_disconnect_reason": self._last_disconnect_reason,

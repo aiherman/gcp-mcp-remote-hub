@@ -14,7 +14,8 @@ proxy_url: null
 terminal_backend: tmux
 
 default_cwd: ~/workspace
-max_output_bytes: 32768
+# Default 8KB (~2k tokens); oversized outputs auto-spill to <task_log_dir>/outputs/ with head 25% + tail 75%
+max_output_bytes: 8192
 
 # Strict directory allowlist for fs_read / fs_write / fs_search / fs_patch
 allowed_roots:
@@ -30,6 +31,12 @@ ssh_targets: {}
 #    port: 22
 #    key_path: ~/.ssh/your_key
 
+# Optional named presets runnable via exec_cli(preset="...") to avoid multi-hop LLM loops (v2.4.1)
+presets: {}
+#  adb_err: "adb logcat -d -v time *:E | tail -n 60"
+#  docker_ps_err: "docker ps -a --format 'table {{.Names}}\t{{.Status}}' | grep -v Up || true"
+#  proxy_check: "curl -sS --max-time 5 -x http://127.0.0.1:2080 -o /dev/null -w 'proxy_http=%{http_code} time=%{time_total}s\n' https://www.google.com/generate_204"
+
 # Optional auto-fallback to direct WSS when proxy_url fails consecutively
 proxy_fallback_direct: false
 proxy_fail_threshold: 3
@@ -42,7 +49,7 @@ fallback_dns_servers:
   - 1.1.1.1
   - 8.8.8.8
 
-# Disk-backed streaming background task logs & liveness detection (v2.3.0)
+# Disk-backed streaming background task logs & liveness detection (v2.3.0+)
 task_log_dir: ~/mcp-agent/tasks
 task_retention_count: 50
 task_retention_hours: 168
