@@ -92,6 +92,13 @@ def _resolve_serial(adb_bin: str, requested: str | None) -> str:
     devs = [d for d in list_online_serials(adb_bin) if d.get("state") == "device"]
     if not devs:
         raise RuntimeError("No online ADB devices attached.")
+    if len(devs) == 1:
+        return devs[0]["serial"]
+    # Probe liveness when multiple devices are listed (skip stale/closed forwarded tunnels)
+    for d in devs:
+        rc, _, _ = _run_adb(adb_bin, ["shell", "true"], serial=d["serial"], timeout=2)
+        if rc == 0:
+            return d["serial"]
     return devs[0]["serial"]
 
 
