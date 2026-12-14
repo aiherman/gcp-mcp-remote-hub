@@ -21,21 +21,22 @@ cloud-dev   mac-mini      home-nas
 
 ## 核心特性
 
-- **11 个精简 MCP 工具（含标准 MCP `annotations`）**：
-  - `list_nodes`：查看所有已注册节点在线状态、Agent 版本与漂移、运行宿主（`launchd`/`docker`/`systemd`）、WSS RTT/重连统计、健康摘要与 SSH 目标。
+- **12 个精简 MCP 工具（含标准 MCP `annotations`）**：
+  - `list_nodes`：查看所有已注册节点在线状态、Agent 版本与漂移、运行宿主（`launchd`/`docker`/`systemd`）、WSS RTT/重连统计、健康摘要与 SSH 目标；支持 `detail="pulse"` 一跳聚合各节点后台任务、`tmux` 会话、Git 仓库脏状态与监听端口。
+  - `run_pipeline`：在 Hub 侧以单次 MCP 往返串行编排 1–12 步工具调用，支持 `{{steps.<id>.text}}` / `{{steps.<id>.json.<path>}}` 模板插值、`stop_on_error` / `continue_on_error` 与总超时护栏，大幅降低长链路任务往返耗时。
   - `cluster_doctor`：一键并发执行 Hub（Origin CA 证书余期、版本漂移）与全节点 7 层全链路体检（运行态、DNS/FakeIP、代理 vs 直连 `/healthz` RTT、TLS、WSS、SSH 免密预检并附精确修复建议如 `ssh-copy-id`）。
   - `exec_cli`：同步/后台异步命令执行、显式 `bash`/`zsh` 切换、SSH 跳板目标调用、支持 `promote_on_timeout=true`（超时自动转后台不杀进程）及进程组级干净回收。
   - `task_manage`：落盘持久化后台长任务管理（`list` / `status` / `read` / `wait` / `stdin` / `kill`）：
     - 按块 UTF-8 落盘，彻底解决 64KB 单行截断与无换行交互提示不可见问题；
     - 5 态活性诊断（`running_active` / `running_quiet_busy` / `waiting_input_suspect` / `stalled_suspect` / `exited`）与退出前 drain 屏障；
     - 字节游标增量读取（`offset` + Head/Tail 折叠）、历史回溯（`start_line`/`end_line`/`grep`）与事件驱动阻塞等待（`action='wait'` + `until_regex`）。
-  - `fs_read` / `fs_write` / `fs_search` / `fs_patch`：白名单目录内流式 OOM-safe 文件读取、`ripgrep` 检索（自动同步 `denied_file_patterns`）、并发安全且保留权限位的原子 Patch。
-  - `iterm_send` / `iterm_read`：持久化 `tmux` / `iTerm2` / `Terminal.app` 会话控制（适合 TUI 或人工接管）。
+  - `fs_read` / `fs_write` / `fs_search` / `fs_patch`：白名单目录内流式 OOM-safe 文件读取（支持 `paths` 最多 15 文件批量读取与 `mode="outline"` 代码大纲抽取）、`ripgrep` 检索（自动同步 `denied_file_patterns`）、支持多文件 2PC 原子修改（`edits`）、`fuzzy_match`、`dry_run`、`checkpoint` 与 `verify_cmd` 验证失败自动回滚的 `fs_patch`。
+  - `iterm_send` / `iterm_read`：持久化 `tmux` / `iTerm2` / `Terminal.app` 会话控制；支持 Bracketed Paste（多行代码/引号免转义）、一跳 `wait_sec` + `until_regex` 等待回显与 `strip_ansi` 净屏读取。
   - `get_audit_logs`：查询 SQLite 审计日志，内置扩展密钥脱敏（含 GitHub/Google/AWS/API Key/JWT）。
-- **高可用连接与全链路容灾（Hub v1.4.0 / Agent v2.3.0）**：
+- **高可用连接、全链路容灾与治理护栏（Hub v1.5.0 / Agent v2.4.0）**：
   - 主动出站 WSS 连接，支持 HTTP 代理与失败自动切换直连（`proxy_fallback_direct`）+ 自定义 DNS 兜底；回切前需通过真实端到端 `/healthz` 连续探活（防 sing-box 假活震荡）。
-  - Hub 侧支持 WSS 心跳读超时（快速清理半开连接）、非破坏性 `X-Probe-Only` 探针、`SIGHUP` 热重载即时同步 `hello_update`。
-  - `/status` 看板展示 Origin CA 证书余期、版本漂移、双链路 RTT、SSH 红绿灯与一键全链路体检。
+  - Hub 侧支持 WSS 心跳读超时（快速清理半开连接）、非破坏性 `X-Probe-Only` 探针、`SIGHUP` 热重载即时同步 `hello_update`、以及低版本 Agent 能力防呆（`AGENT_UPGRADE_REQUIRED`）。
+  - `/status` 看板展示 Origin CA 证书余期、版本漂移、双链路 RTT、SSH 红绿灯、一键全链路体检与 **紧急只读冻结开关（`readonly_freeze`）**。
 - **安全边界**：
   - 北向 OAuth 2.1（PKCE S256）+ 客户端级 `redirect_uri` 校验 + 动态客户端注册上限 + 登录限流。
   - 南向按设备独立 Bearer Token 鉴权（`AGENT_TOKENS_JSON` / `AGENT_TOKENS_FILE`）。
@@ -47,12 +48,12 @@ cloud-dev   mac-mini      home-nas
 ```text
 .
 ├── hub/
-│   ├── hub_server.py               # MCP Hub 服务端 v1.4.0（FastAPI + OAuth 2.1 + WSS + SQLite + Doctor）
-│   ├── status_ui.py                # /status Web 状态、全链路体检与审计看板
+│   ├── hub_server.py               # MCP Hub 服务端 v1.5.0（FastAPI + OAuth 2.1 + WSS + SQLite + Pipeline + Doctor）
+│   ├── status_ui.py                # /status Web 状态、只读冻结开关、全链路体检与审计看板
 │   ├── requirements.txt
 │   └── .env.example                # 环境变量模板（切勿提交真实 .env）
 ├── agent/
-│   ├── mac_agent.py                # 跨平台单文件 Agent v2.3.0（macOS / Linux / Docker）
+│   ├── mac_agent.py                # 跨平台单文件 Agent v2.4.0（macOS / Linux / Docker）
 │   ├── requirements.txt
 │   └── agent_config.example.yaml   # 设备配置模板（切勿提交真实 token）
 ├── deploy/

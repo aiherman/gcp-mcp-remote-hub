@@ -128,6 +128,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .dur-med { color:var(--amber); }
     .dur-slow { color:var(--rose); font-weight:700; }
     .empty { padding:28px; text-align:center; color:var(--muted); }
+    .freeze-banner { display:none; align-items:center; justify-content:space-between; gap:12px; padding:11px 16px; margin-bottom:18px; border-radius:10px; background:rgba(244,63,94,.16); border:1px solid rgba(244,63,94,.48); color:#fecdd3; font-size:13px; }
+    .freeze-banner.active { display:flex; }
+    .btn-freeze-on { background:rgba(244,63,94,.22); border-color:rgba(244,63,94,.6); color:#fecdd3; font-weight:600; }
 
     @media (max-width:900px) { .kpi-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .detail-grid { grid-template-columns:1fr; } }
     @media (max-width:560px) { .kpi-grid { grid-template-columns:1fr; } }
@@ -137,10 +140,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="wrap">
     <header class="topbar">
       <div class="brand">
-        <h1>GCP MCP Hub 状态看板 <span id="hubVer" class="badge b-sky">v1.4.0</span></h1>
+        <h1>GCP MCP Hub 状态看板 <span id="hubVer" class="badge b-sky">v1.5.0</span></h1>
         <div class="brand-sub">运行监控与全链路体检 · 上次同步：<span id="lastSync" class="mono">-</span></div>
       </div>
       <div class="actions">
+        <button id="freezeBtn" class="btn" type="button">紧急只读冻结</button>
         <button id="doctorBtn" class="btn" type="button">全链路体检</button>
         <button id="autoBtn" class="btn btn-active" type="button">自动刷新: 开 (15s)</button>
         <button id="refreshBtn" class="btn" type="button">立即刷新</button>
@@ -149,6 +153,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </form>
       </div>
     </header>
+
+    <div id="freezeBanner" class="freeze-banner">
+      <div><strong>⚠ 紧急只读冻结已启用（readonly_freeze）</strong>：Hub 当前已拦截所有写入与执行类工具（exec_cli / fs_write / fs_patch / iterm_send / task_manage 写操作），仅放行只读观测。</div>
+      <button id="unfreezeBannerBtn" class="btn btn-freeze-on" type="button">解除冻结</button>
+    </div>
 
     <section class="kpi-grid">
       <div class="kpi">
@@ -191,6 +200,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <select id="nodeSel" class="ctrl"><option value="">全部节点</option></select>
         <select id="toolSel" class="ctrl">
           <option value="">全部工具</option>
+          <option value="run_pipeline">run_pipeline</option>
           <option value="exec_cli">exec_cli</option>
           <option value="task_manage">task_manage</option>
           <option value="cluster_doctor">cluster_doctor</option>
@@ -248,6 +258,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     };
     const summarizeArgs = (tool, args) => {
       if (!args || typeof args !== "object") return String(args || "");
+      if (tool === "run_pipeline") {
+        const n = Array.isArray(args.steps) ? args.steps.length : 0;
+        const names = Array.isArray(args.steps) ? args.steps.map(s => s?.tool || "?").slice(0, 4).join(" -> ") : "";
+        return `${n} steps${names ? ": " + names : ""}${n > 4 ? " ..." : ""}`;
+      }
       if (tool === "exec_cli") return (args.ssh_target ? `[ssh:${args.ssh_target}] ` : "") + (args.command || "");
       if (tool === "task_manage") {
         const extra = [];
@@ -257,10 +272,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (args.input_text) extra.push(`in=${args.input_text}`);
         return `${args.action || ""} ${args.task_id || ""} ${extra.join(" ")}`.trim();
       }
-      if (tool === "fs_read" || tool === "fs_write" || tool === "fs_patch") return args.path || "";
+      if (tool === "fs_read") {
+        const mode = args.mode === "outline" ? "[outline] " : "";
+        if (Array.isArray(args.paths) && args.paths.length) return `${mode}batch(${args.paths.length}): ${args.paths.slice(0, 2).join(", ")}${args.paths.length > 2 ? " ..." : ""}`;
+        return `${mode}${args.path || ""}`;
+      }
+      if (tool === "fs_write") return args.path || "";
+      if (tool === "fs_patch") {
+        const flags = [];
+        if (args.dry_run) flags.push("dry_run");
+        if (args.verify_cmd) flags.push("verify");
+        const prefix = flags.length ? `[${flags.join(",")}] ` : "";
+        if (Array.isArray(args.edits) && args.edits.length) return `${prefix}edits(${args.edits.length})`;
+        return `${prefix}${args.path || ""}`;
+      }
       if (tool === "fs_search") return `/${args.query || ""}/ in ${args.path || "."}`;
       if (tool === "cluster_doctor") return args.node_id ? `node=${args.node_id}` : "all nodes";
-      if (tool === "iterm_send") return `[${args.session_name || "mcp"}] ${args.control_char ? "Ctrl+"+args.control_char : (args.command || "")}`;
+      if (tool === "iterm_send") {
+        const wait = args.wait_sec ? ` (wait=${args.wait_sec}s)` : "";
+        return `[${args.session_name || "mcp"}] ${args.control_char ? "Ctrl+"+args.control_char : (args.command || "")}${wait}`;
+      }
       if (tool === "iterm_read") return `[${args.session_name || "mcp"}] lines=${args.lines || 60}`;
       return JSON.stringify(args);
     };
@@ -293,8 +324,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById("hubVer").textContent = "v" + hub.version;
       document.getElementById("hubUptime").textContent = fmtDur(hub.uptime_sec);
       document.getElementById("hubDbInfo").textContent = `hub.db ${hub.db_size_kb} KB · ${hub.rss_mb} MB RSS`;
-      document.getElementById("hubStatus").textContent = "健康";
-      document.getElementById("hubStatus").className = "badge b-green";
+      document.getElementById("hubStatus").textContent = hub.readonly_freeze ? "只读冻结" : "健康";
+      document.getElementById("hubStatus").className = "badge " + (hub.readonly_freeze ? "b-rose" : "b-green");
+      const frozen = Boolean(hub.readonly_freeze);
+      document.getElementById("freezeBanner").classList.toggle("active", frozen);
+      const fBtn = document.getElementById("freezeBtn");
+      fBtn.textContent = frozen ? "解除只读冻结" : "紧急只读冻结";
+      fBtn.classList.toggle("btn-freeze-on", frozen);
       renderCertBadge(hub.tls_cert);
       if (hub.expected_agent_version) {
         document.getElementById("expectedVerHint").textContent = `期望 Agent 版本 v${hub.expected_agent_version} · 漂移 / fallback / SSH 异常将自动高亮`;
@@ -463,6 +499,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function toggleFreeze(targetFrozen) {
+      const current = Boolean(cachedData?.hub?.readonly_freeze);
+      const next = typeof targetFrozen === "boolean" ? targetFrozen : !current;
+      const btn = document.getElementById("freezeBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/freeze", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ frozen: next }),
+        });
+        if (res.status === 401) { window.location.reload(); return; }
+        await fetchStatus();
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     function resetTimer() {
       clearInterval(timer);
       if (autoRefresh) {
@@ -470,6 +525,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    document.getElementById("freezeBtn").addEventListener("click", () => toggleFreeze());
+    document.getElementById("unfreezeBannerBtn").addEventListener("click", () => toggleFreeze(false));
     document.getElementById("doctorBtn").addEventListener("click", runDoctor);
     document.getElementById("refreshBtn").addEventListener("click", fetchStatus);
     document.getElementById("autoBtn").addEventListener("click", () => {
