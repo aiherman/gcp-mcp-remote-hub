@@ -49,8 +49,8 @@ logger = logging.getLogger("mcp-hub")
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-HUB_VERSION = "1.5.1"
-EXPECTED_AGENT_VERSION = os.getenv("EXPECTED_AGENT_VERSION", "2.4.1").strip()
+HUB_VERSION = "1.5.2"
+EXPECTED_AGENT_VERSION = os.getenv("EXPECTED_AGENT_VERSION", "2.4.2").strip()
 HUB_STARTED_AT = time.time()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://mcp.example.com").rstrip("/")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")

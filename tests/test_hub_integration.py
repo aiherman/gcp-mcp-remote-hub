@@ -73,7 +73,7 @@ def live_hub(tmp_path_factory: pytest.TempPathFactory):
     os.environ["ADMIN_PASSWORD"] = "test-admin-pw"
     os.environ["HUB_DB_PATH"] = str(tmp / "hub.db")
     os.environ["TLS_CERT_PATH"] = str(cert_path)
-    os.environ["EXPECTED_AGENT_VERSION"] = "2.4.1"
+    os.environ["EXPECTED_AGENT_VERSION"] = "2.4.2"
     os.environ["MAX_OAUTH_CLIENTS"] = "3"
     os.environ["AGENT_TOKENS_JSON"] = json.dumps({"mac-mini": "tok_mini_secret", "mbp": "tok_mbp_secret"})
 
@@ -235,7 +235,7 @@ async def test_end_to_end_agent_mcp_doctor_and_probe_only(live_hub: dict) -> Non
                 assert r.status_code == 200
                 nodes = json.loads(r.json()["result"]["content"][0]["text"])
                 mini = next(n for n in nodes if n["node_id"] == "mac-mini")
-                if mini["status"] == "online" and mini.get("agent_version") == "2.4.1":
+                if mini["status"] == "online" and mini.get("agent_version") == "2.4.2":
                     break
                 await asyncio.sleep(0.15)
             else:
@@ -264,7 +264,7 @@ async def test_end_to_end_agent_mcp_doctor_and_probe_only(live_hub: dict) -> Non
             # 3) X-Probe-Only handshake succeeds AND does NOT kick live mac-mini daemon
             probe = await agent._probe_wss_standalone()
             assert probe["probe_ok"] is True
-            assert probe["hub_version"] == "1.5.1"
+            assert probe["hub_version"] == "1.5.2"
             assert probe["daemon_online"] is True
             assert agent._active_ws is not None and not agent._active_ws.closed
 
@@ -332,10 +332,10 @@ async def test_end_to_end_agent_mcp_doctor_and_probe_only(live_hub: dict) -> Non
                 },
             )
             doc = json.loads(r_doc.json()["result"]["content"][0]["text"])
-            assert doc["hub"]["version"] == "1.5.1"
+            assert doc["hub"]["version"] == "1.5.2"
             assert doc["hub"]["tls_cert"]["status"] == "ok"
             assert "mac-mini" in doc["nodes"]
-            assert doc["nodes"]["mac-mini"]["runtime"]["agent_version"] == "2.4.1"
+            assert doc["nodes"]["mac-mini"]["runtime"]["agent_version"] == "2.4.2"
 
             # 7) list_nodes(detail="pulse") aggregates live pulse on mac-mini and degrades on offline mbp
             r_pulse = await client.post(
@@ -499,7 +499,7 @@ async def test_end_to_end_agent_mcp_doctor_and_probe_only(live_hub: dict) -> Non
             assert login.status_code == 303
             authed_doc = await client.post(f"{base}/api/doctor?node_id=mac-mini")
             assert authed_doc.status_code == 200
-            assert authed_doc.json()["hub"]["version"] == "1.5.1"
+            assert authed_doc.json()["hub"]["version"] == "1.5.2"
 
             # Enable readonly_freeze
             fr_on = await client.post(f"{base}/api/freeze", json={"frozen": True})

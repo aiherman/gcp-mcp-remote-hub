@@ -58,7 +58,7 @@ try:
 except ImportError:
     iterm2 = None
 
-AGENT_VERSION = "2.4.1"
+AGENT_VERSION = "2.4.2"
 
 
 def _setup_logging() -> logging.Logger:
@@ -412,8 +412,24 @@ def _truncate(text: str, max_bytes: int) -> str:
     return f"{head}\n\n...[truncated {len(encoded) - max_bytes} bytes]"
 
 
-def _clean_cli_output(text: str) -> str:
-    """Strip ANSI codes, collapse carriage-return progress bars, and fold 4+ consecutive identical lines."""
+_LOG_TS_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+\d+\s+\d+\s+"  # Android logcat -v threadtime
+    r"|\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+"  # Android logcat -v time / syslog
+    r"|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+"  # ISO8601
+    r"|[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+"  # glog
+    r")"
+)
+
+
+def _normalize_dedup_key(line: str) -> str:
+    """Strip leading timestamp/PID/TID prefixes so repetitive logcat/syslog bursts can fold."""
+    stripped = _LOG_TS_PREFIX_RE.sub("", line)
+    return stripped if stripped else line
+
+
+def _clean_cli_output(text: str, *, max_line_chars: int = 800) -> str:
+    """Strip ANSI codes, collapse carriage-return progress bars, soft-truncate ultra-long lines, and fold repetitive bursts."""
     if not text:
         return ""
     cleaned = _strip_ansi(text).replace("\r\n", "\n")
@@ -423,22 +439,34 @@ def _clean_cli_output(text: str) -> str:
             # Keep last non-empty overwrite segment (collapses docker/curl/crane progress bars)
             segs = [s for s in raw_line.split("\r") if s.strip()]
             raw_line = segs[-1] if segs else ""
-        collapsed_lines.append(raw_line.rstrip())
+        raw_line = raw_line.rstrip()
+        if max_line_chars > 0 and len(raw_line) > max_line_chars:
+            raw_line = f"{raw_line[:max_line_chars]} ... [line truncated, total {len(raw_line)} chars]"
+        collapsed_lines.append(raw_line)
 
-    # Fold runs of >= 4 consecutive identical non-empty lines
+    # Fold runs of >= 4 consecutive identical OR timestamp-normalized identical non-empty lines
     out_lines: list[str] = []
     i = 0
     n = len(collapsed_lines)
     while i < n:
         line = collapsed_lines[i]
         j = i + 1
+        all_exact = True
         if line:
-            while j < n and collapsed_lines[j] == line:
+            key = _normalize_dedup_key(line)
+            while j < n and collapsed_lines[j] and _normalize_dedup_key(collapsed_lines[j]) == key:
+                if collapsed_lines[j] != line:
+                    all_exact = False
                 j += 1
         run_len = j - i
         if run_len >= 4:
-            out_lines.append(line)
-            out_lines.append(f"... (repeated {run_len - 1} more times)")
+            if all_exact:
+                out_lines.append(line)
+                out_lines.append(f"... (repeated {run_len - 1} more times)")
+            else:
+                out_lines.append(line)
+                out_lines.append(f"... ({run_len - 2} similar lines omitted)")
+                out_lines.append(collapsed_lines[j - 1])
         else:
             out_lines.extend(collapsed_lines[i:j])
         i = j
@@ -1741,6 +1769,7 @@ class MacAgent:
 
     def _apply_reloadable_config(self, config: dict[str, Any]) -> None:
         self.max_output_bytes: int = int(config.get("max_output_bytes", 8192))
+        self.max_line_chars: int = int(config.get("max_line_chars", 800))
         raw_cwd = config.get("default_cwd") or "~"
         self.default_cwd: str = str(Path(raw_cwd).expanduser())
         self.allowed_roots: list[Path] = [
@@ -1898,14 +1927,17 @@ class MacAgent:
         *,
         label: str = "cli",
         raw: bool = False,
+        spill_source: str | None = None,
     ) -> str:
         """Clean ANSI/progress/duplicates, redact secrets, and spill full text to 0600 file if over budget."""
-        processed = text if raw else _clean_cli_output(text)
+        processed = text if raw else _clean_cli_output(text, max_line_chars=self.max_line_chars)
         redacted = redact_secrets(processed.strip())
         encoded = redacted.encode("utf-8", errors="replace")
         if len(encoded) <= max_bytes:
             return redacted
 
+        spill_text = redact_secrets((spill_source if spill_source is not None else processed).strip())
+        spill_bytes = len(spill_text.encode("utf-8", errors="replace"))
         spill_hint = ""
         try:
             out_dir = self._spill_output_dir()
@@ -1917,14 +1949,14 @@ class MacAgent:
             safe_lbl = re.sub(r"[^a-zA-Z0-9_-]", "", label)[:16] or "cli"
             fname = f"{int(time.time())}_{secrets.token_hex(4)}_{safe_lbl}.log"
             spill_path = out_dir / fname
-            spill_path.write_text(redacted, encoding="utf-8")
+            spill_path.write_text(spill_text, encoding="utf-8")
             try:
                 os.chmod(spill_path, 0o600)
             except Exception:
                 pass
             self._prune_spill_files(out_dir)
             spill_hint = (
-                f"\n[full output ({len(encoded)} bytes) saved to {spill_path}; "
+                f"\n[full output ({spill_bytes} bytes) saved to {spill_path}; "
                 "use fs_read(start_line/end_line) or fs_search to inspect]"
             )
         except Exception as exc:
@@ -2136,8 +2168,9 @@ class MacAgent:
         body = stdout
         if stderr:
             body = f"{body}\n--- stderr ---\n{stderr}" if body else f"--- stderr ---\n{stderr}"
+        raw_body = body
         if not raw_mode:
-            body = _clean_cli_output(body)
+            body = _clean_cli_output(body, max_line_chars=self.max_line_chars)
 
         filter_notes: list[str] = []
         if compiled_grep is not None:
@@ -2156,8 +2189,11 @@ class MacAgent:
             meta_parts.append(f"preset={preset_name}")
         meta_parts.extend(filter_notes)
         combined = f"[{' | '.join(meta_parts)}]\n{body}" if body else f"[{' | '.join(meta_parts)}]"
+        spill_combined = f"[{' | '.join(meta_parts)}]\n{raw_body}" if raw_body else combined
         logger.info("exec_cli target=%s rc=%s elapsed=%ss cmd=%r", ssh_target or "local", proc.returncode, elapsed, command)
-        cleaned = self._shape_and_spill_output(combined, out_budget, label=preset_name or "cli", raw=True)
+        cleaned = self._shape_and_spill_output(
+            combined, out_budget, label=preset_name or "cli", raw=True, spill_source=spill_combined
+        )
         return {"ok": proc.returncode == 0, "output": cleaned, "error": cleaned}
 
     async def handle_task_manage(self, params: dict[str, Any]) -> dict[str, Any]:

@@ -16,6 +16,8 @@ terminal_backend: tmux
 default_cwd: ~/workspace
 # Default 8KB (~2k tokens); oversized outputs auto-spill to <task_log_dir>/outputs/ with head 25% + tail 75%
 max_output_bytes: 8192
+# Soft-truncate ultra-long single lines (e.g. dumpsys connectivity / uiautomator XML) when raw=false; 0 disables
+max_line_chars: 800
 
 # Strict directory allowlist for fs_read / fs_write / fs_search / fs_patch
 allowed_roots:

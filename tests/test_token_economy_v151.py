@@ -207,3 +207,70 @@ async def test_task_manage_forwards_max_bytes_and_fs_read_default_16kb(tmp_path:
     assert r_read_small["ok"] is True and r_read_large["ok"] is True
     assert len(r_read_small["output"]) < len(r_read_large["output"])
     assert len(r_read_large["output"]) > 10000
+
+
+def test_clean_cli_output_long_line_truncation_and_timestamp_dedup() -> None:
+    huge_line = "NetworkAgentInfo{" + ("x" * 2000) + "}"
+    logcat_burst = "\n".join(
+        [
+            f"12-14 22:19:4{i}.123 10805 27091 I Finsky  : retry downloading metadata"
+            for i in range(6)
+        ]
+    )
+    cleaned = mac_agent._clean_cli_output(f"{huge_line}\n{logcat_burst}\nEND\n", max_line_chars=200)
+    assert "[line truncated, total 2018 chars]" in cleaned
+    assert "... (4 similar lines omitted)" in cleaned
+    assert "22:19:40.123" in cleaned
+    assert "22:19:45.123" in cleaned
+    assert cleaned.strip().endswith("END")
+
+
+def test_adb_helper_parsers_offline() -> None:
+    import adb_helper  # type: ignore
+
+    # 1) parse_connectivity_dump compacts huge NetworkAgentInfo lines
+    sample_conn = (
+        "  NetworkAgentInfo{network{132} handle{57034} ni{VPN CONNECTED extra: VPN:io.nekohasekai.sfa} "
+        "Score(Policies : IS_VPN&IS_VALIDATED) lp{{InterfaceName: tun0 "
+        "LinkAddresses: [ 172.19.0.1/30 ] DnsAddresses: [ /172.19.0.2 ] MTU: 1500}}}\n"
+    )
+    parsed_conn = adb_helper.parse_connectivity_dump(sample_conn)
+    assert len(parsed_conn) == 1
+    assert "net=132 iface=tun0" in parsed_conn[0]
+    assert "VALIDATED" in parsed_conn[0]
+    assert "172.19.0.1/30" in parsed_conn[0]
+
+    # 2) parse_ui_xml extracts actionable nodes with center coords
+    sample_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<hierarchy rotation="0">'
+        '<node text="" content-desc="" clickable="false" bounds="[0,0][1080,2400]">'
+        '<node text="Save" content-desc="" resource-id="com.app:id/btn_save" '
+        'clickable="true" checkable="false" bounds="[100,200][300,400]" />'
+        "</node></hierarchy>"
+    )
+    nodes = adb_helper.parse_ui_xml(sample_xml)
+    assert len(nodes) == 1
+    assert "(200,300)" in nodes[0]
+    assert "[click]" in nodes[0]
+    assert "text='Save'" in nodes[0]
+    assert "id=btn_save" in nodes[0]
+
+    # 3) filter_and_fold_logcat drops adbd/SmartPower noise and folds bursts
+    sample_lc = "\n".join(
+        [
+            "12-14 22:14:31.250 12420 12420 I adbd    : logcat -d",
+            "12-14 22:14:31.251  2399  2693 I SmartPower: idle->background",
+            "12-14 22:14:32.001 10805 10805 E Finsky  : err code 503",
+            "12-14 22:14:33.001 10805 10805 E Finsky  : err code 503",
+            "12-14 22:14:34.001 10805 10805 E Finsky  : err code 503",
+            "12-14 22:14:35.001 10805 10805 E Finsky  : err code 503",
+            "12-14 22:14:36.001 10805 10805 E Finsky  : err code 503",
+        ]
+    )
+    lc_out = adb_helper.filter_and_fold_logcat(sample_lc, lines=20)
+    joined = "\n".join(lc_out)
+    assert "adbd" not in joined
+    assert "SmartPower" not in joined
+    assert "3 similar logcat lines omitted" in joined
+
