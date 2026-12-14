@@ -172,3 +172,38 @@ def test_hub_schema_slimming_profiles_and_sqlite_migration(tmp_path: Path, monke
     assert rows[0]["response_chars"] == 400
     assert rows[1]["response_chars"] == 10000
     assert rows[1]["est_tokens"] == 2500
+
+
+@pytest.mark.asyncio
+async def test_task_manage_forwards_max_bytes_and_fs_read_default_16kb(tmp_path: Path) -> None:
+    agent = _make_agent(tmp_path)
+
+    # 1) fs_read default max_bytes matches Hub schema (16384)
+    big_file = tmp_path / "ws" / "big.txt"
+    big_file.write_text(("A" * 99 + "\n") * 250, encoding="utf-8")  # 25,000 bytes
+    r_fs = await agent.handle_fs_read({"path": str(big_file)})
+    assert r_fs["ok"] is True
+    assert "truncated" in r_fs["output"]
+    assert len(r_fs["output"].encode("utf-8")) < 18000
+
+    # 2) task_manage read/wait honors caller-provided max_bytes
+    py_cmd = f'{sys.executable} -c "[print(f\'row_{{i:04d}} \' + \'z\'*80) for i in range(150)]"'
+    r_bg = await agent.handle_exec_cli({"command": py_cmd, "background": True})
+    assert r_bg["ok"] is True
+    task_id = r_bg["output"].split("task_id=")[1].split()[0].strip()
+
+    r_wait = await agent.handle_task_manage(
+        {"action": "wait", "task_id": task_id, "wait_sec": 10, "max_bytes": 1024}
+    )
+    assert r_wait["ok"] is True
+    assert len(r_wait["output"].encode("utf-8")) < 2500
+
+    r_read_small = await agent.handle_task_manage(
+        {"action": "read", "task_id": task_id, "offset": 0, "max_bytes": 1024}
+    )
+    r_read_large = await agent.handle_task_manage(
+        {"action": "read", "task_id": task_id, "offset": 0, "max_bytes": 16384}
+    )
+    assert r_read_small["ok"] is True and r_read_large["ok"] is True
+    assert len(r_read_small["output"]) < len(r_read_large["output"])
+    assert len(r_read_large["output"]) > 10000

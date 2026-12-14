@@ -2171,6 +2171,12 @@ class MacAgent:
             t = self.tasks.get(task_id)
             state = await self.tasks.compute_state(t, inspect_proc=True)
             return {"ok": True, "output": state}
+        req_max_bytes = params.get("max_bytes")
+        out_budget = (
+            max(1024, min(int(req_max_bytes), 65536))
+            if req_max_bytes is not None
+            else self.max_output_bytes
+        )
         if action == "read":
             offset_val = params.get("offset")
             start_line_val = params.get("start_line")
@@ -2182,7 +2188,7 @@ class MacAgent:
                 start_line=int(start_line_val) if start_line_val is not None else None,
                 end_line=int(end_line_val) if end_line_val is not None else None,
                 grep=str(params["grep"]) if params.get("grep") else None,
-                max_bytes=self.max_output_bytes,
+                max_bytes=out_budget,
             )
             return {"ok": True, "output": out}
         if action == "wait":
@@ -2193,7 +2199,7 @@ class MacAgent:
                 wait_sec=int(params.get("wait_sec", 25)),
                 until_regex=str(params["until_regex"]) if params.get("until_regex") else None,
                 tail_lines=int(params.get("tail_lines", 80)),
-                max_bytes=self.max_output_bytes,
+                max_bytes=out_budget,
             )
             return {"ok": True, "output": out}
         if action == "stdin":
@@ -2203,7 +2209,7 @@ class MacAgent:
                 task_id, input_text, press_enter=press_enter, tail_lines=int(params.get("tail_lines", 80))
             )
             logger.info("task_manage stdin task_id=%s bytes=%d", task_id, len(input_text))
-            return {"ok": True, "output": _truncate(redact_secrets(out), self.max_output_bytes)}
+            return {"ok": True, "output": _truncate(redact_secrets(out), out_budget)}
         if action == "kill":
             msg = await self.tasks.kill(task_id)
             logger.info("task_manage kill task_id=%s", task_id)
@@ -2415,7 +2421,8 @@ class MacAgent:
         mode = str(params.get("mode", "content") or "content").strip().lower()
         if mode not in ("content", "outline"):
             return {"ok": False, "error": f"Invalid mode '{mode}'; expected 'content' or 'outline'."}
-        max_bytes = max(1, min(int(params.get("max_bytes", 32768)), 131072))
+        raw_max_bytes = params.get("max_bytes")
+        max_bytes = max(1, min(int(raw_max_bytes if raw_max_bytes is not None else 16384), 131072))
 
         if has_single:
             res = self._read_single_file(
