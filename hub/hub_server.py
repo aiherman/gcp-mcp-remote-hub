@@ -987,9 +987,8 @@ MCP_TOOLS = [
     {
         "name": "exec_cli",
         "description": (
-            "Run shell command or named preset on a node/ssh_target. "
-            "Output defaults to 8KB (ANSI/progress stripped, oversized logs spilled to disk). "
-            "Use grep/tail_lines for noisy logs; background/promote_on_timeout for long jobs."
+            "Run builds, git, tests, or named deterministic presets (do NOT use to read/edit files—use fs_read/fs_patch). "
+            "Output defaults to 8KB (spilled to disk if larger); use grep/tail_lines for noisy logs and background/promote_on_timeout for long jobs."
         ),
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
@@ -1015,7 +1014,7 @@ MCP_TOOLS = [
     },
     {
         "name": "task_manage",
-        "description": "Manage background tasks: list, status, read (offset/lines/grep), wait (event-driven), stdin, kill.",
+        "description": "Manage background tasks: prefer event-driven wait (wait_sec/until_regex) + offset/grep instead of polling; also supports list, status, read, stdin, kill.",
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
@@ -1079,7 +1078,7 @@ MCP_TOOLS = [
     },
     {
         "name": "fs_read",
-        "description": "Read file(s) in allowed_roots or spilled logs. Supports batch paths (<=15) and mode='outline'.",
+        "description": "Read files in allowed_roots or spilled logs. Prefer mode='outline' first, then targeted start_line/end_line ranges or batch paths (<=15) instead of full-file dumps.",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
@@ -1114,7 +1113,7 @@ MCP_TOOLS = [
     },
     {
         "name": "fs_search",
-        "description": "Search text/regex in allowed_roots or spilled logs via ripgrep.",
+        "description": "Locate callers, definitions, or text/regex in allowed_roots or spilled logs via ripgrep before reading or patching.",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
@@ -1132,7 +1131,7 @@ MCP_TOOLS = [
     },
     {
         "name": "fs_patch",
-        "description": "Atomic 2PC search-and-replace on 1+ files (edits<=20). Supports fuzzy_match, dry_run, checkpoint, verify_cmd auto-rollback.",
+        "description": "Primary atomic 2PC edit tool (prefer over exec_cli shell edits) for 1+ files (edits<=20); supports fuzzy_match, dry_run, checkpoint, verify_cmd auto-rollback.",
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
@@ -1188,7 +1187,7 @@ MCP_TOOLS = [
     },
     {
         "name": "run_pipeline",
-        "description": "Chain 1-12 tool steps on Hub in 1 round-trip. Supports {{steps.<id>.text|json.<path>}} interpolation.",
+        "description": "Chain 2-12 Hub steps in 1 round-trip (prefer over sequential tool calls); supports {{steps.<id>.text|json.<path>}} interpolation.",
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         "inputSchema": {
             "type": "object",
