@@ -323,3 +323,76 @@ async def test_fs_patch_checkpoint_and_verify_cmd_rollback(tmp_path: Path) -> No
     assert r_git["ok"] is True
     assert "checkpoint=git" in r_git["output"]
     assert gfile.read_text(encoding="utf-8") == "X = 2\n"
+
+
+@pytest.mark.asyncio
+async def test_fs_read_default_window_and_cursor_hints(tmp_path: Path) -> None:
+    agent = _make_agent(tmp_path)
+    ws = tmp_path / "ws"
+    f = ws / "many_lines.txt"
+    f.write_text("".join(f"row-{i}\n" for i in range(1, 201)), encoding="utf-8")
+
+    # Single-file un-ranged read defaults to lines 1-120 with total_lines and next_start_line
+    r1 = await agent.handle_fs_read({"path": str(f)})
+    assert r1["ok"] is True
+    assert "lines 1-120 of 200" in r1["output"]
+    assert "1: row-1" in r1["output"]
+    assert "120: row-120" in r1["output"]
+    assert "121: row-121" not in r1["output"]
+    assert "next_start_line=121" in r1["output"]
+
+    # Batch un-ranged read defaults to lines 1-60
+    r_batch = await agent.handle_fs_read({"paths": [str(f)]})
+    assert r_batch["ok"] is True
+    assert "lines 1-60 of 200" in r_batch["output"]
+    assert "next_start_line=61" in r_batch["output"]
+
+
+@pytest.mark.asyncio
+async def test_fs_patch_start_end_line_anchoring(tmp_path: Path) -> None:
+    agent = _make_agent(tmp_path)
+    ws = tmp_path / "ws"
+    dup = ws / "dup.py"
+    dup.write_text(
+        "def f1():\n    val = 1\n    return val\n\ndef f2():\n    val = 1\n    return val\n",
+        encoding="utf-8",
+    )
+
+    # Without line anchoring, duplicate old_text fails
+    r_ambig = await agent.handle_fs_patch({"path": str(dup), "old_text": "val = 1", "new_text": "val = 2"})
+    assert r_ambig["ok"] is False
+    assert "matched 2 times" in r_ambig["error"]
+
+    # Invalid range rejected before modifying
+    r_bad_rng = await agent.handle_fs_patch(
+        {"path": str(dup), "old_text": "val = 1", "new_text": "val = 2", "start_line": 5, "end_line": 2}
+    )
+    assert r_bad_rng["ok"] is False
+    assert "end_line (2) must be >= start_line (5)" in r_bad_rng["error"]
+
+    # Anchor strictly to lines 5-7 (f2 only)
+    r_f2 = await agent.handle_fs_patch(
+        {"path": str(dup), "old_text": "val = 1", "new_text": "val = 2", "start_line": 5, "end_line": 7}
+    )
+    assert r_f2["ok"] is True
+    txt = dup.read_text(encoding="utf-8")
+    assert "def f1():\n    val = 1\n" in txt
+    assert "def f2():\n    val = 2\n" in txt
+
+    # Multi-edit with fuzzy_match + start_line/end_line
+    r_multi = await agent.handle_fs_patch(
+        {
+            "edits": [
+                {
+                    "path": str(dup),
+                    "old_text": "val = 1",
+                    "new_text": "val = 10",
+                    "start_line": 1,
+                    "end_line": 3,
+                }
+            ],
+            "fuzzy_match": True,
+        }
+    )
+    assert r_multi["ok"] is True
+    assert "def f1():\n    val = 10\n" in dup.read_text(encoding="utf-8")

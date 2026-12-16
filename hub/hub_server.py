@@ -1078,7 +1078,7 @@ MCP_TOOLS = [
     },
     {
         "name": "fs_read",
-        "description": "Read files in allowed_roots or spilled logs. Prefer mode='outline' first, then targeted start_line/end_line ranges or batch paths (<=15) instead of full-file dumps.",
+        "description": "Read files in allowed_roots or spilled logs. Unbounded reads default to lines 1-120 (8KB cap) with total_lines/next_start_line hints; pass mode='outline' for large files or start_line/end_line to page.",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
@@ -1089,7 +1089,7 @@ MCP_TOOLS = [
                 "mode": {"type": "string", "enum": ["content", "outline"], "default": "content"},
                 "start_line": {"type": "integer", "minimum": 1},
                 "end_line": {"type": "integer", "minimum": 1},
-                "max_bytes": {"type": "integer", "default": 16384, "minimum": 1, "maximum": 131072},
+                "max_bytes": {"type": "integer", "default": 8192, "minimum": 1, "maximum": 131072},
             },
             "required": ["node_id"],
             "additionalProperties": False,
@@ -1131,7 +1131,7 @@ MCP_TOOLS = [
     },
     {
         "name": "fs_patch",
-        "description": "Primary atomic 2PC edit tool (prefer over exec_cli shell edits) for 1+ files (edits<=20); supports fuzzy_match, dry_run, checkpoint, verify_cmd auto-rollback.",
+        "description": "Primary atomic 2PC edit tool (prefer over exec_cli shell edits) for 1+ files (edits<=20); supports start_line/end_line anchoring, fuzzy_match, dry_run, checkpoint, verify_cmd auto-rollback.",
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
@@ -1140,6 +1140,8 @@ MCP_TOOLS = [
                 "path": {"type": "string"},
                 "old_text": {"type": "string"},
                 "new_text": {"type": "string"},
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1},
                 "replace_all": {"type": "boolean", "default": False},
                 "expected_sha256": {"type": "string"},
                 "edits": {
@@ -1152,6 +1154,8 @@ MCP_TOOLS = [
                             "path": {"type": "string"},
                             "old_text": {"type": "string"},
                             "new_text": {"type": "string"},
+                            "start_line": {"type": "integer", "minimum": 1},
+                            "end_line": {"type": "integer", "minimum": 1},
                             "replace_all": {"type": "boolean", "default": False},
                             "expected_sha256": {"type": "string"},
                         },

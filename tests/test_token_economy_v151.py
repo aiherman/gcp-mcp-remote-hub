@@ -178,13 +178,14 @@ def test_hub_schema_slimming_profiles_and_sqlite_migration(tmp_path: Path, monke
 async def test_task_manage_forwards_max_bytes_and_fs_read_default_16kb(tmp_path: Path) -> None:
     agent = _make_agent(tmp_path)
 
-    # 1) fs_read default max_bytes matches Hub schema (16384)
+    # 1) fs_read default max_bytes matches Hub schema (8192)
     big_file = tmp_path / "ws" / "big.txt"
     big_file.write_text(("A" * 99 + "\n") * 250, encoding="utf-8")  # 25,000 bytes
     r_fs = await agent.handle_fs_read({"path": str(big_file)})
     assert r_fs["ok"] is True
     assert "truncated" in r_fs["output"]
-    assert len(r_fs["output"].encode("utf-8")) < 18000
+    assert "next_start_line=" in r_fs["output"]
+    assert len(r_fs["output"].encode("utf-8")) < 9000
 
     # 2) task_manage read/wait honors caller-provided max_bytes
     py_cmd = f'{sys.executable} -c "[print(f\'row_{{i:04d}} \' + \'z\'*80) for i in range(150)]"'
