@@ -2451,49 +2451,59 @@ class MacAgent:
             out = _truncate(redact_secrets(header + outline), budget)
             return {"ok": True, "path": str(path), "output": out}
 
-        if start_line is not None or end_line is not None:
-            s = max(1, int(start_line)) if start_line is not None else 1
+        s = max(1, int(start_line)) if start_line is not None else 1
+        if start_line is None and end_line is None:
+            e: int | None = 60 if batch_mode else 120
+        else:
             e = int(end_line) if end_line is not None else None
-            if e is not None and e < s:
-                return {"ok": False, "path": str(path), "error": f"end_line ({e}) must be >= start_line ({s})"}
-            numbered: list[str] = []
-            acc_bytes = 0
-            last_seen_line = 0
-            reached_eof = True
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
-                for idx, raw_line in enumerate(fh, 1):
-                    last_seen_line = idx
-                    if idx < s:
-                        continue
-                    if e is not None and idx > e:
-                        reached_eof = False
-                        break
-                    item = f"{idx}: {raw_line.rstrip(chr(13) + chr(10))}"
-                    numbered.append(item)
-                    acc_bytes += len(item.encode("utf-8", errors="replace")) + 1
-                    if acc_bytes > budget + 4096:
-                        reached_eof = False
-                        break
-            if not numbered and s > last_seen_line and last_seen_line > 0:
-                return {
-                    "ok": False,
-                    "path": str(path),
-                    "error": f"start_line {s} exceeds total lines ({last_seen_line}) in {path}",
-                }
-            shown_end = s + len(numbered) - 1 if numbered else s
-            total_label = str(last_seen_line) if reached_eof else f">={last_seen_line}"
-            header = f"[{path} lines {s}-{shown_end} of {total_label}]\n"
-            out = _truncate(redact_secrets(header + "\n".join(numbered)), budget)
-            return {"ok": True, "path": str(path), "output": out}
+        if e is not None and e < s:
+            return {"ok": False, "path": str(path), "error": f"end_line ({e}) must be >= start_line ({s})"}
 
-        with path.open("rb") as fh:
-            chunk = fh.read(budget + 1)
-        truncated = len(chunk) > budget
-        text = chunk[:budget].decode("utf-8", errors="replace")
-        if truncated:
-            remaining = max(0, file_size - budget)
-            text += f"\n\n...[truncated {remaining} bytes]"
-        return {"ok": True, "path": str(path), "output": redact_secrets(text)}
+        numbered: list[str] = []
+        acc_bytes = 0
+        last_seen_line = 0
+        shown_end = s - 1
+        reached_eof = True
+        header_reserve = 128
+        hint_reserve = 96
+        body_budget = max(128, budget - header_reserve - hint_reserve)
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, raw_line in enumerate(fh, 1):
+                last_seen_line = idx
+                if idx < s:
+                    continue
+                if e is not None and idx > e:
+                    reached_eof = False
+                    break
+                item = f"{idx}: {raw_line.rstrip(chr(13) + chr(10))}"
+                item_bytes = len(item.encode("utf-8", errors="replace")) + 1
+                if numbered and (acc_bytes + item_bytes > body_budget):
+                    reached_eof = False
+                    break
+                numbered.append(item)
+                acc_bytes += item_bytes
+                shown_end = idx
+            if not reached_eof and file_size <= 2 * 1024 * 1024:
+                last_seen_line += sum(1 for _ in fh)
+                total_label = str(last_seen_line)
+            else:
+                total_label = str(last_seen_line) if reached_eof else f">={last_seen_line}"
+
+        if not numbered and s > last_seen_line and last_seen_line > 0:
+            return {
+                "ok": False,
+                "path": str(path),
+                "error": f"start_line {s} exceeds total lines ({last_seen_line}) in {path}",
+            }
+        if not numbered:
+            shown_end = s
+        header = f"[{path} lines {s}-{shown_end} of {total_label}]\n"
+        out = redact_secrets(header + "\n".join(numbered))
+        if len(out.encode("utf-8", errors="replace")) > max(64, budget - hint_reserve):
+            out = _truncate(out, max(64, budget - hint_reserve))
+        if not reached_eof:
+            out += f"\n...[truncated; next_start_line={shown_end + 1} | tip: pass start_line/end_line or mode='outline']"
+        return {"ok": True, "path": str(path), "output": out}
 
     async def handle_fs_read(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_path = params.get("path")
@@ -2507,7 +2517,7 @@ class MacAgent:
         if mode not in ("content", "outline"):
             return {"ok": False, "error": f"Invalid mode '{mode}'; expected 'content' or 'outline'."}
         raw_max_bytes = params.get("max_bytes")
-        max_bytes = max(1, min(int(raw_max_bytes if raw_max_bytes is not None else 16384), 131072))
+        max_bytes = max(1, min(int(raw_max_bytes if raw_max_bytes is not None else 8192), 131072))
 
         if has_single:
             res = self._read_single_file(
@@ -2743,6 +2753,8 @@ class MacAgent:
                     "path": str(raw_path),
                     "old_text": str(params.get("old_text", "")),
                     "new_text": str(params.get("new_text", "")),
+                    "start_line": params.get("start_line"),
+                    "end_line": params.get("end_line"),
                     "replace_all": bool(params.get("replace_all", False)),
                     "expected_sha256": params.get("expected_sha256"),
                 }
@@ -2759,6 +2771,8 @@ class MacAgent:
                         "path": str(item["path"]),
                         "old_text": str(item.get("old_text", "")),
                         "new_text": str(item.get("new_text", "")),
+                        "start_line": item.get("start_line"),
+                        "end_line": item.get("end_line"),
                         "replace_all": bool(item.get("replace_all", False)),
                         "expected_sha256": item.get("expected_sha256"),
                     }
@@ -2788,6 +2802,18 @@ class MacAgent:
         for idx, ed in enumerate(edit_list):
             if not ed["old_text"]:
                 return {"ok": False, "error": f"old_text must be non-empty (failed_edit_index={idx})"}
+            s_raw = ed.get("start_line")
+            e_raw = ed.get("end_line")
+            s_ln = int(s_raw) if s_raw is not None else None
+            e_ln = int(e_raw) if e_raw is not None else None
+            if s_ln is not None and s_ln < 1:
+                return {"ok": False, "error": f"start_line must be >= 1 (failed_edit_index={idx})"}
+            if e_ln is not None and e_ln < 1:
+                return {"ok": False, "error": f"end_line must be >= 1 (failed_edit_index={idx})"}
+            if s_ln is not None and e_ln is not None and e_ln < s_ln:
+                return {"ok": False, "error": f"end_line ({e_ln}) must be >= start_line ({s_ln}) (failed_edit_index={idx})"}
+            ed["start_line"] = s_ln
+            ed["end_line"] = e_ln
             try:
                 p = self._resolve_allowed_path(ed["path"])
             except Exception as exc:
@@ -2841,43 +2867,65 @@ class MacAgent:
                 old_norm = ed["old_text"].replace("\r\n", "\n")
                 new_norm = ed["new_text"].replace("\r\n", "\n")
                 replace_all = bool(ed["replace_all"])
+                s_ln = ed.get("start_line")
+                e_ln = ed.get("end_line")
                 cur = st["current_norm"]
 
-                count = cur.count(old_norm)
+                if s_ln is not None or e_ln is not None:
+                    lines = cur.splitlines(keepends=True)
+                    s_idx = (s_ln - 1) if s_ln is not None else 0
+                    e_idx = e_ln if e_ln is not None else len(lines)
+                    if s_idx >= len(lines):
+                        return {
+                            "ok": False,
+                            "error": f"start_line {s_ln} exceeds total lines ({len(lines)}) in {p} (failed_edit_index={idx}). Zero files modified.",
+                        }
+                    prefix = "".join(lines[:s_idx])
+                    target = "".join(lines[s_idx:e_idx])
+                    suffix = "".join(lines[e_idx:])
+                    scope_label = f" lines {s_idx + 1}-{min(e_idx, len(lines))}"
+                else:
+                    prefix = ""
+                    target = cur
+                    suffix = ""
+                    scope_label = ""
+
+                count = target.count(old_norm)
                 if count > 0:
                     if count > 1 and not replace_all:
                         return {
                             "ok": False,
                             "error": (
-                                f"old_text matched {count} times in {p} (failed_edit_index={idx}); "
-                                "include more surrounding context or set replace_all=true. Zero files modified."
+                                f"old_text matched {count} times in {p}{scope_label} (failed_edit_index={idx}); "
+                                "include more surrounding context, narrow start_line/end_line, or set replace_all=true. Zero files modified."
                             ),
                         }
-                    st["current_norm"] = (
-                        cur.replace(old_norm, new_norm) if replace_all else cur.replace(old_norm, new_norm, 1)
+                    patched_target = (
+                        target.replace(old_norm, new_norm) if replace_all else target.replace(old_norm, new_norm, 1)
                     )
+                    st["current_norm"] = prefix + patched_target + suffix
                     st["replacements"] += count if replace_all else 1
                 elif fuzzy_match:
-                    fuzzy_out, fuzzy_cnt = _fuzzy_replace(cur, old_norm, new_norm, replace_all=replace_all)
+                    fuzzy_out, fuzzy_cnt = _fuzzy_replace(target, old_norm, new_norm, replace_all=replace_all)
                     if fuzzy_out is None:
                         if fuzzy_cnt > 1:
                             return {
                                 "ok": False,
                                 "error": (
-                                    f"fuzzy_match found {fuzzy_cnt} ambiguous matches in {p} (failed_edit_index={idx}). "
+                                    f"fuzzy_match found {fuzzy_cnt} ambiguous matches in {p}{scope_label} (failed_edit_index={idx}). "
                                     "Zero files modified."
                                 ),
                             }
                         return {
                             "ok": False,
-                            "error": f"old_text not found in {p} even with fuzzy_match (failed_edit_index={idx}). Zero files modified.",
+                            "error": f"old_text not found in {p}{scope_label} even with fuzzy_match (failed_edit_index={idx}). Zero files modified.",
                         }
-                    st["current_norm"] = fuzzy_out
+                    st["current_norm"] = prefix + fuzzy_out + suffix
                     st["replacements"] += fuzzy_cnt
                 else:
                     return {
                         "ok": False,
-                        "error": f"old_text not found in {p} (failed_edit_index={idx}). Zero files modified.",
+                        "error": f"old_text not found in {p}{scope_label} (failed_edit_index={idx}). Zero files modified.",
                     }
 
             # Build diffs
