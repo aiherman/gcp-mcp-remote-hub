@@ -127,6 +127,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     pre { font-family:var(--mono); font-size:12px; color:#e2e8f0; white-space:pre-wrap; word-break:break-word; max-height:220px; overflow:auto; }
     .dur-med { color:var(--amber); }
     .dur-slow { color:var(--rose); font-weight:700; }
+    .dur-sub { font-size:10.5px; color:var(--muted); font-weight:400; line-height:1.2; margin-top:1px; }
+    .t-bar { height:7px; border-radius:999px; background:rgba(148,163,184,0.14); overflow:hidden; display:flex; margin-bottom:8px; }
+    .t-seg { height:100%; min-width:2px; }
+    .t-pills { display:flex; flex-wrap:wrap; gap:6px; font-family:var(--mono); font-size:11.5px; }
+    .t-pill { background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:2px 7px; color:var(--sec); display:inline-flex; align-items:center; gap:5px; }
+    .t-dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
     .empty { padding:28px; text-align:center; color:var(--muted); }
     .freeze-banner { display:none; align-items:center; justify-content:space-between; gap:12px; padding:11px 16px; margin-bottom:18px; border-radius:10px; background:rgba(244,63,94,.16); border:1px solid rgba(244,63,94,.48); color:#fecdd3; font-size:13px; }
     .freeze-banner.active { display:flex; }
@@ -461,6 +467,41 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById("logCount").textContent = list.length;
       document.getElementById("logEmpty").style.display = list.length ? "none" : "block";
 
+      const TIMING_META = [
+        ["hub_queue_ms", "hub", "#818cf8"],
+        ["ws_rtt_ms", "ws_rtt", "#38bdf8"],
+        ["agent_exec_ms", "exec", "#10b981"],
+        ["ssh_hop_ms", "ssh_hop", "#f59e0b"],
+        ["sanitize_ms", "sanitize", "#a78bfa"],
+      ];
+      const fmtTimings = (tm, totalMs) => {
+        if (!tm || typeof tm !== "object") return { title: "", sub: "", pane: "" };
+        const items = TIMING_META.filter(([k]) => tm[k] != null);
+        if (!items.length) return { title: "", sub: "", pane: "" };
+        const title = items.map(([k, lbl]) => `${lbl}=${tm[k]}ms`).join(" | ");
+        const subParts = [];
+        if (tm.ws_rtt_ms != null) subParts.push(`ws ${tm.ws_rtt_ms}`);
+        if (tm.agent_exec_ms != null) subParts.push(`exec ${tm.agent_exec_ms}`);
+        if (tm.ssh_hop_ms != null) subParts.push(`ssh ${tm.ssh_hop_ms}`);
+        const sub = subParts.length ? `<div class="dur-sub">${subParts.slice(0, 2).join(" · ")}</div>` : "";
+        const denom = Math.max(1, totalMs || items.reduce((s, [k]) => s + Number(tm[k] || 0), 0));
+        const segs = items.map(([k, lbl, col]) => {
+          const v = Number(tm[k] || 0);
+          const w = v > 0 ? Math.max(1.5, (v / denom) * 100) : 0;
+          return w > 0 ? `<div class="t-seg" style="width:${w.toFixed(1)}%;background:${col};" title="${lbl}: ${v}ms"></div>` : "";
+        }).join("");
+        const pills = items.map(([k, lbl, col]) =>
+          `<span class="t-pill"><span class="t-dot" style="background:${col};"></span>${lbl}: <b>${tm[k]}ms</b></span>`
+        ).join("");
+        const pane = `
+          <div class="pane" style="grid-column:1/-1;">
+            <div class="pane-t">分段耗时 (timings_ms · 总计 ${totalMs}ms)</div>
+            <div class="t-bar">${segs}</div>
+            <div class="t-pills">${pills}</div>
+          </div>`;
+        return { title, sub, pane };
+      };
+
       document.getElementById("logBody").innerHTML = list.map(r => {
         const open = expanded.has(r.id);
         const durCls = r.duration_ms >= 10000 ? "dur-slow" : r.duration_ms >= 3000 ? "dur-med" : "";
@@ -468,6 +509,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const tok = r.est_tokens != null ? r.est_tokens : Math.ceil(rc / 4);
         const sizeCls = rc > 20000 ? "dur-slow" : rc > 8192 ? "dur-med" : "";
         const sizeLbl = rc >= 1000 ? `~${(tok / 1000).toFixed(1)}k` : `~${tok}`;
+        const tmInfo = fmtTimings(r.timings_ms, r.duration_ms);
         return `
           <tr class="row ${r.ok ? "" : "fail"}" data-id="${r.id}">
             <td class="mono" style="color:var(--muted);">#${r.id}</td>
@@ -475,13 +517,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <td><span class="badge b-sky">${esc(r.node_id)}</span></td>
             <td><span class="badge b-muted">${esc(r.tool_name)}</span></td>
             <td><span class="badge ${r.ok ? "b-green" : "b-rose"}">${r.ok ? "成功" : "失败"}</span></td>
-            <td class="mono ${durCls}" style="text-align:right;white-space:nowrap;">${r.duration_ms} ms</td>
+            <td class="mono ${durCls}" style="text-align:right;white-space:nowrap;" title="${esc(tmInfo.title)}">${r.duration_ms} ms${tmInfo.sub}</td>
             <td class="mono ${sizeCls}" style="text-align:right;white-space:nowrap;" title="${rc.toLocaleString()} chars">${sizeLbl} tok</td>
             <td class="cmd mono">${esc(summarizeArgs(r.tool_name, r.args))}</td>
           </tr>
           <tr class="detail ${open ? "open" : ""}">
             <td colspan="8">
               <div class="detail-grid">
+                ${tmInfo.pane}
                 <div class="pane"><div class="pane-t">调用参数 (已脱敏)</div><pre>${esc(JSON.stringify(r.args, null, 2))}</pre></div>
                 <div class="pane"><div class="pane-t">输出预览</div><pre style="color:${r.ok ? "#a7f3d0" : "#fda4af"}">${esc(r.output_preview)}</pre></div>
               </div>

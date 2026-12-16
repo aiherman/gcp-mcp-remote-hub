@@ -63,6 +63,7 @@ RPC_DEFAULT_TIMEOUT = float(os.getenv("RPC_DEFAULT_TIMEOUT", "45"))
 WS_READ_TIMEOUT = float(os.getenv("WS_READ_TIMEOUT", "90"))
 PIPELINE_MAX_TOTAL_TIMEOUT = float(os.getenv("PIPELINE_MAX_TOTAL_TIMEOUT", "75"))
 AUDIT_MAX_ROWS = int(os.getenv("AUDIT_MAX_ROWS", "5000"))
+SLOW_CALL_THRESHOLD_MS = int(os.getenv("SLOW_CALL_THRESHOLD_MS", "3000") or "3000")
 MAX_OAUTH_CLIENTS = int(os.getenv("MAX_OAUTH_CLIENTS", "100"))
 AGENT_TOKENS_FILE = os.getenv("AGENT_TOKENS_FILE", "").strip()
 STATUS_COOKIE_NAME = "mcp_status_session"
@@ -417,7 +418,8 @@ class HubStore:
                     ok INTEGER NOT NULL,
                     duration_ms INTEGER NOT NULL,
                     output_preview TEXT NOT NULL,
-                    response_chars INTEGER NOT NULL DEFAULT 0
+                    response_chars INTEGER NOT NULL DEFAULT 0,
+                    timings_json TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_node ON audit_logs(node_id, ts DESC);
@@ -431,6 +433,8 @@ class HubStore:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_logs)").fetchall()}
             if "response_chars" not in cols:
                 conn.execute("ALTER TABLE audit_logs ADD COLUMN response_chars INTEGER NOT NULL DEFAULT 0")
+            if "timings_json" not in cols:
+                conn.execute("ALTER TABLE audit_logs ADD COLUMN timings_json TEXT NOT NULL DEFAULT '{}'")
             static_id = os.getenv("STATIC_OAUTH_CLIENT_ID", "").strip()
             static_secret = os.getenv("STATIC_OAUTH_CLIENT_SECRET", "").strip()
             if static_id and static_secret:
@@ -606,6 +610,7 @@ class HubStore:
         ok: bool,
         duration_ms: int,
         output_text: str,
+        timings_ms: dict[str, int] | None = None,
     ) -> None:
         now = int(time.time())
         ts_iso = datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc).strftime(
@@ -615,14 +620,15 @@ class HubStore:
         redacted_out = redact_secrets(output_text)
         response_chars = len(redacted_out)
         out_str = _preview(redacted_out, 500)
+        timings_str = _compact_json(timings_ms) if timings_ms else "{}"
         self._audit_write_count += 1
         with self._conn() as conn:
             conn.execute(
                 """
-                INSERT INTO audit_logs (ts, ts_iso, node_id, tool_name, args_json, ok, duration_ms, output_preview, response_chars)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO audit_logs (ts, ts_iso, node_id, tool_name, args_json, ok, duration_ms, output_preview, response_chars, timings_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (now, ts_iso, node_id, tool_name, args_str, 1 if ok else 0, duration_ms, out_str, response_chars),
+                (now, ts_iso, node_id, tool_name, args_str, 1 if ok else 0, duration_ms, out_str, response_chars, timings_str),
             )
             if self._audit_write_count % 50 == 0:
                 conn.execute(
@@ -654,7 +660,7 @@ class HubStore:
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
-            SELECT id, ts_iso, node_id, tool_name, args_json, ok, duration_ms, output_preview, response_chars
+            SELECT id, ts_iso, node_id, tool_name, args_json, ok, duration_ms, output_preview, response_chars, timings_json
             FROM audit_logs
             {where}
             ORDER BY id DESC
@@ -669,6 +675,12 @@ class HubStore:
                 parsed_args = json.loads(r["args_json"])
             except Exception:
                 parsed_args = r["args_json"]
+            try:
+                parsed_timings = json.loads(r["timings_json"] or "{}")
+                if not isinstance(parsed_timings, dict):
+                    parsed_timings = {}
+            except Exception:
+                parsed_timings = {}
             resp_chars = int(r["response_chars"] or 0)
             results.append(
                 {
@@ -679,6 +691,7 @@ class HubStore:
                     "args": parsed_args,
                     "ok": bool(r["ok"]),
                     "duration_ms": r["duration_ms"],
+                    "timings_ms": parsed_timings,
                     "response_chars": resp_chars,
                     "est_tokens": (resp_chars + 3) // 4,
                     "output_preview": r["output_preview"],
@@ -925,7 +938,12 @@ class DeviceRegistry:
             await sess.websocket.send_json(
                 {"type": "rpc_request", "req_id": req_id, "action": action, "params": params}
             )
-            return await asyncio.wait_for(fut, timeout=timeout)
+            t_sent = time.monotonic()
+            res = await asyncio.wait_for(fut, timeout=timeout)
+            t_recv = time.monotonic()
+            if isinstance(res, dict):
+                return {**res, "_hub_rpc_timings": {"t_sent": t_sent, "t_recv": t_recv}}
+            return res
         except asyncio.TimeoutError:
             return {"ok": False, "error": f"RPC '{action}' on node '{node_id}' timed out after {timeout}s"}
         except Exception as exc:
@@ -1245,11 +1263,12 @@ def _schedule_audit_log(
     ok: bool,
     duration_ms: int,
     output_text: str,
+    timings_ms: dict[str, int] | None = None,
 ) -> None:
     async def _worker() -> None:
         try:
             await asyncio.to_thread(
-                store.write_audit_log, node_id, tool_name, args, ok, duration_ms, output_text
+                store.write_audit_log, node_id, tool_name, args, ok, duration_ms, output_text, timings_ms
             )
         except Exception as exc:
             logger.warning("Non-blocking audit log write failed: %s", exc)
@@ -1991,13 +2010,52 @@ async def _execute_tool_call(
             rpc_timeout = min(rpc_timeout, rem)
 
         res = await registry.call_node(node_id, tool_name, args, timeout=rpc_timeout)
-        duration_ms = int((time.monotonic() - t0) * 1000)
+        agent_timings = res.pop("_agent_timings_ms", None) if isinstance(res, dict) else None
+        hub_rpc = res.pop("_hub_rpc_timings", None) if isinstance(res, dict) else None
+        t_san0 = time.monotonic()
         ok = bool(res.get("ok", False))
         text = res.get("output") if ok else res.get("error", "Unknown agent error")
         if not isinstance(text, str):
             text = _compact_json(text)
         text = redact_secrets(text)
-        _schedule_audit_log(node_id, tool_name, args, ok, duration_ms, text)
+        t_end = time.monotonic()
+        hub_sanitize_ms = int((t_end - t_san0) * 1000)
+        duration_ms = int((t_end - t0) * 1000)
+
+        timings_ms: dict[str, int] = {}
+        if isinstance(hub_rpc, dict):
+            timings_ms["hub_queue_ms"] = max(0, int((hub_rpc["t_sent"] - t0) * 1000))
+            rpc_roundtrip_ms = max(0, int((hub_rpc["t_recv"] - hub_rpc["t_sent"]) * 1000))
+        else:
+            timings_ms["hub_queue_ms"] = 0
+            rpc_roundtrip_ms = None
+
+        agent_sanitize_ms = 0
+        if isinstance(agent_timings, dict):
+            if agent_timings.get("agent_total_ms") is not None and rpc_roundtrip_ms is not None:
+                timings_ms["ws_rtt_ms"] = max(0, rpc_roundtrip_ms - int(agent_timings["agent_total_ms"]))
+            if agent_timings.get("agent_exec_ms") is not None:
+                timings_ms["agent_exec_ms"] = int(agent_timings["agent_exec_ms"])
+            if agent_timings.get("ssh_hop_ms") is not None:
+                timings_ms["ssh_hop_ms"] = int(agent_timings["ssh_hop_ms"])
+            if agent_timings.get("sanitize_ms") is not None:
+                agent_sanitize_ms = int(agent_timings["sanitize_ms"])
+        timings_ms["sanitize_ms"] = agent_sanitize_ms + hub_sanitize_ms
+
+        _schedule_audit_log(node_id, tool_name, args, ok, duration_ms, text, timings_ms=timings_ms)
+        if not in_pipeline and SLOW_CALL_THRESHOLD_MS > 0 and duration_ms > SLOW_CALL_THRESHOLD_MS:
+            parts = [f"total={duration_ms}ms"]
+            for k, label in (
+                ("hub_queue_ms", "hub"),
+                ("ws_rtt_ms", "ws"),
+                ("agent_exec_ms", "exec"),
+                ("ssh_hop_ms", "ssh"),
+                ("sanitize_ms", "sanitize"),
+            ):
+                if k in timings_ms:
+                    parts.append(f"{label}={timings_ms[k]}ms")
+            slow_line = f"[slow: {' | '.join(parts)}]"
+            text = f"{text}\n{slow_line}" if text else slow_line
         return ok, text, False
 
     return False, f"Unknown tool: {tool_name}", True
@@ -2295,7 +2353,10 @@ async def agent_ws(websocket: WebSocket) -> None:
                 req_id = msg.get("req_id")
                 fut = session.pending.get(req_id)
                 if fut is not None and not fut.done():
-                    fut.set_result(msg.get("result") or {"ok": False, "error": "Empty response"})
+                    res = msg.get("result") or {"ok": False, "error": "Empty response"}
+                    if isinstance(res, dict) and isinstance(msg.get("timings_ms"), dict):
+                        res = {**res, "_agent_timings_ms": msg["timings_ms"]}
+                    fut.set_result(res)
     except WebSocketDisconnect:
         pass
     except Exception as exc:
