@@ -35,8 +35,14 @@ ssh_targets: {}
 
 # Optional named presets runnable via exec_cli(preset="...") to avoid multi-hop LLM loops (v2.4.1)
 presets: {}
-#  adb_err: "adb logcat -d -v time *:E | tail -n 60"
-#  docker_ps_err: "docker ps -a --format 'table {{.Names}}\t{{.Status}}' | grep -v Up || true"
+#  adb_devices: "python3 ~/mcp-agent/adb_helper.py devices"
+#  adb_net: "python3 ~/mcp-agent/adb_helper.py net"
+#  adb_ui: "python3 ~/mcp-agent/adb_helper.py ui"
+#  adb_logcat_err: "python3 ~/mcp-agent/adb_helper.py logcat --level E --lines 60"
+#  docker_health: "python3 ~/mcp-agent/docker_health.py --containers app-web,app-worker --probe-urls http://127.0.0.1:8080/healthz"
+#  docker_heal: "python3 ~/mcp-agent/docker_health.py --containers app-web,app-worker --heal --probe-urls http://127.0.0.1:8080/healthz"
+#  launchd_health: "python3 ~/mcp-agent/launchd_health.py --label com.example.daemon --proxy-url http://127.0.0.1:2080 --listen-ports 8080"
+#  launchd_kickstart: "python3 ~/mcp-agent/launchd_health.py --label com.example.daemon --proxy-url http://127.0.0.1:2080 --listen-ports 8080 --kickstart"
 #  proxy_check: "curl -sS --max-time 5 -x http://127.0.0.1:2080 -o /dev/null -w 'proxy_http=%{http_code} time=%{time_total}s\n' https://www.google.com/generate_204"
 
 # Optional auto-fallback to direct WSS when proxy_url fails consecutively
