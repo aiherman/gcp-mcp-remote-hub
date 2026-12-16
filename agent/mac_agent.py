@@ -22,6 +22,7 @@ import asyncio
 import codecs
 import collections
 import contextlib
+import contextvars
 import datetime
 import difflib
 import email.utils
@@ -389,6 +390,10 @@ NON_INTERACTIVE_ENV = {
     "PAGER": "cat",
     "LESS": "-FRX",
 }
+
+_RPC_TIMINGS_CTX: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "_rpc_timings_ctx", default=None
+)
 
 
 def redact_secrets(text: str) -> str:
@@ -2101,15 +2106,31 @@ class MacAgent:
                 return {"ok": False, "error": f"Invalid grep regex: {exc}"}
 
         t0 = time.monotonic()
+        ssh_hop_ms: int | None = None
+        if ssh_target:
+            cached_ssh = self._ssh_check_cache.get(ssh_target)
+            if isinstance(cached_ssh, dict) and cached_ssh.get("ssh_rtt_ms") is not None:
+                try:
+                    ssh_hop_ms = int(round(float(cached_ssh["ssh_rtt_ms"])))
+                except (TypeError, ValueError):
+                    pass
 
         proc = await self._spawn_cli(command, ssh_target, shell, cwd)
 
         if background:
             task = await self.tasks.start(proc, command, ssh_target or "local")
+            agent_exec_ms = int((time.monotonic() - t0) * 1000)
             logger.info("exec_cli[bg] task_id=%s target=%s cmd=%r", task.task_id, task.target, command)
+            t_san0 = time.monotonic()
             preview = await self.tasks.read_output(
                 task.task_id, tail_lines=tail_lines or 40, grep=grep_pat, max_bytes=out_budget
             )
+            t_ctx = _RPC_TIMINGS_CTX.get()
+            if t_ctx is not None:
+                t_ctx["agent_exec_ms"] = agent_exec_ms
+                t_ctx["sanitize_ms"] = int((time.monotonic() - t_san0) * 1000)
+                if ssh_hop_ms is not None:
+                    t_ctx["ssh_hop_ms"] = ssh_hop_ms
             return {"ok": True, "output": preview}
 
         if promote_on_timeout:
@@ -2124,6 +2145,8 @@ class MacAgent:
                         await asyncio.wait_for(task._cond.wait(), timeout=min(rem, 1.0))
                     except asyncio.TimeoutError:
                         pass
+            agent_exec_ms = int((time.monotonic() - t0) * 1000)
+            t_san0 = time.monotonic()
             if not task.running:
                 out = await self.tasks.read_output(
                     task.task_id,
@@ -2132,6 +2155,12 @@ class MacAgent:
                     grep=grep_pat,
                     max_bytes=out_budget,
                 )
+                t_ctx = _RPC_TIMINGS_CTX.get()
+                if t_ctx is not None:
+                    t_ctx["agent_exec_ms"] = agent_exec_ms
+                    t_ctx["sanitize_ms"] = int((time.monotonic() - t_san0) * 1000)
+                    if ssh_hop_ms is not None:
+                        t_ctx["ssh_hop_ms"] = ssh_hop_ms
                 logger.info(
                     "exec_cli[promote] target=%s rc=%s elapsed=%ss cmd=%r",
                     ssh_target or "local",
@@ -2143,6 +2172,12 @@ class MacAgent:
             preview = await self.tasks.read_output(
                 task.task_id, offset=0, grep=grep_pat, max_bytes=out_budget
             )
+            t_ctx = _RPC_TIMINGS_CTX.get()
+            if t_ctx is not None:
+                t_ctx["agent_exec_ms"] = agent_exec_ms
+                t_ctx["sanitize_ms"] = int((time.monotonic() - t_san0) * 1000)
+                if ssh_hop_ms is not None:
+                    t_ctx["ssh_hop_ms"] = ssh_hop_ms
             banner = (
                 f"[promoted_to_background after {timeout}s — process kept running; "
                 f"use task_manage(action='wait', task_id='{task.task_id}', offset={task.total_bytes}) to continue]\n"
@@ -2154,6 +2189,11 @@ class MacAgent:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
             await _kill_process_group(proc, proc.pid)
+            t_ctx = _RPC_TIMINGS_CTX.get()
+            if t_ctx is not None:
+                t_ctx["agent_exec_ms"] = int((time.monotonic() - t0) * 1000)
+                if ssh_hop_ms is not None:
+                    t_ctx["ssh_hop_ms"] = ssh_hop_ms
             return {
                 "ok": False,
                 "error": (
@@ -2162,7 +2202,9 @@ class MacAgent:
                 ),
             }
 
-        elapsed = round(time.monotonic() - t0, 2)
+        t_exec_end = time.monotonic()
+        agent_exec_ms = int((t_exec_end - t0) * 1000)
+        elapsed = round(t_exec_end - t0, 2)
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
         body = stdout
@@ -2194,6 +2236,13 @@ class MacAgent:
         cleaned = self._shape_and_spill_output(
             combined, out_budget, label=preset_name or "cli", raw=True, spill_source=spill_combined
         )
+        agent_sanitize_ms = int((time.monotonic() - t_exec_end) * 1000)
+        t_ctx = _RPC_TIMINGS_CTX.get()
+        if t_ctx is not None:
+            t_ctx["agent_exec_ms"] = agent_exec_ms
+            t_ctx["sanitize_ms"] = agent_sanitize_ms
+            if ssh_hop_ms is not None:
+                t_ctx["ssh_hop_ms"] = ssh_hop_ms
         return {"ok": proc.returncode == 0, "output": cleaned, "error": cleaned}
 
     async def handle_task_manage(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -4103,11 +4152,25 @@ class MacAgent:
         action = str(frame.get("action", ""))
         params = frame.get("params") or {}
         self._in_flight_rpcs += 1
+        timings_ctx: dict[str, int] = {}
+        token = _RPC_TIMINGS_CTX.set(timings_ctx)
         try:
+            t0 = time.monotonic()
             result = await self.dispatch(action, params)
+            agent_total_ms = int((time.monotonic() - t0) * 1000)
+            timings_ctx.setdefault("agent_exec_ms", agent_total_ms)
+            timings_ctx["agent_total_ms"] = agent_total_ms
             if not ws.closed:
-                await ws.send_json({"type": "rpc_response", "req_id": req_id, "result": result})
+                await ws.send_json(
+                    {
+                        "type": "rpc_response",
+                        "req_id": req_id,
+                        "result": result,
+                        "timings_ms": timings_ctx,
+                    }
+                )
         finally:
+            _RPC_TIMINGS_CTX.reset(token)
             self._in_flight_rpcs -= 1
 
 
